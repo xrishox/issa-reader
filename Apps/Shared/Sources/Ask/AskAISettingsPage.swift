@@ -137,6 +137,21 @@ struct AskAISettingsPage: View {
                         if showsAppleCard { appleCard }
                         accountsCard
                     }
+                    AskSectionHeader(title: AskAICopy.skipParatextHeader)
+                    HStack(spacing: 12) {
+                        Text(AskAICopy.skipParatextTitle)
+                            .foregroundStyle(Palette.ink)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        Toggle(AskAICopy.skipParatextTitle, isOn: $settings.askSkipParatext)
+                            .toggleStyle(.switch)
+                            .labelsHidden()
+                            .tint(Palette.tangerine)
+                            .accessibilityIdentifier("settings.ask.skipParatext")
+                    }
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 12)
+                    .askRowGroup()
+                    AskSectionNote(text: AskAICopy.skipParatextNote)
                 } else {
                     AskSectionNote(text: AskAICopy.masterOffNote)
                         .accessibilityIdentifier("settings.ask.offNote")
@@ -179,7 +194,13 @@ struct AskAISettingsPage: View {
         .onChange(of: scenePhase) { _, phase in
             if phase == .active { refresh() }
         }
-        .task { refresh() }
+        .onChange(of: settings.askSkipParatext) { _, enabled in
+            coordinator.setSkipParatext(enabled)
+        }
+        .task {
+            coordinator.setSkipParatext(settings.askSkipParatext)
+            refresh()
+        }
     }
 
     private func refresh() {

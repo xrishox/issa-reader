@@ -331,6 +331,12 @@ final class AskCoordinator {
         return Task { await cloudModel.prewarm() }
     }
 
+    /// Turns search-time front- and back-matter paratext filtering on or off
+    /// immediately without rebuilding any book's index.
+    func setSkipParatext(_ enabled: Bool) {
+        store.setParatextFilteringEnabled(enabled)
+    }
+
     // MARK: - The reader's own providers
 
     /// Whether the on-device model can answer right now.

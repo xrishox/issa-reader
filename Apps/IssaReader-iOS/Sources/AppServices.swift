@@ -94,6 +94,7 @@ final class AppServices {
         app.nowPlayingController = nowPlaying
         // Deleting a download has to take that book's question index with it.
         app.ask = ask
+        ask.setSkipParatext(settings.askSkipParatext)
         // Set at launch rather than when the first question is asked: a
         // notification tapped from a cold launch arrives before any sheet has
         // ever been opened, and a delegate set later would miss it.

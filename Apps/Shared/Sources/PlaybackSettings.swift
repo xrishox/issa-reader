@@ -106,6 +106,13 @@ public final class PlaybackSettings {
         didSet { defaults.set(askSetupNudgeDismissed, forKey: Self.askSetupNudgeDismissedKey) }
     }
 
+    /// Whether Ask skips classified front- and back-matter paratext
+    /// (introductions, character lists, glossaries, next-book previews) at
+    /// search time. Off by default until the reader opts in.
+    public var askSkipParatext: Bool {
+        didSet { defaults.set(askSkipParatext, forKey: Self.askSkipParatextKey) }
+    }
+
     /// How a turned page moves: Slide, Cover, or None.
     ///
     /// Beside `progressScope` and out of `readerStyle` for the same reason —
@@ -195,6 +202,7 @@ public final class PlaybackSettings {
     private static let askAppleServersAgreedKey = "issa.ask.appleServersAgreed"
     private static let askProvidersOffKey = "issa.ask.providersOff"
     private static let askSetupNudgeDismissedKey = "issa.ask.setupNudgeDismissed"
+    private static let askSkipParatextKey = "issa.ask.skipParatext"
     /// Written by builds up to 1.9.0 (72): whether a question started on
     /// Apple's servers. Read once, by `migrateAskDefaults`, and removed.
     static let legacyAppleServersByDefaultKey = "issa.ask.appleServersByDefault"
@@ -300,6 +308,7 @@ public final class PlaybackSettings {
         askAppleServersAgreed = store.object(forKey: Self.askAppleServersAgreedKey) as? Bool ?? false
         askProvidersOff = store.stringArray(forKey: Self.askProvidersOffKey) ?? []
         askSetupNudgeDismissed = store.object(forKey: Self.askSetupNudgeDismissedKey) as? Bool ?? false
+        askSkipParatext = store.object(forKey: Self.askSkipParatextKey) as? Bool ?? false
         // Slide unless the reader chose otherwise — including a value this
         // build cannot read, which a later build might one day write. Absent
         // until the picker is first moved, as `progressScope` is.

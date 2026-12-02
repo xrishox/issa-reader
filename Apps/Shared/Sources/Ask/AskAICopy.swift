@@ -89,6 +89,9 @@ enum AskAICopy {
     static let accountAdd = "Add"
     static func accountSwitch(_ kind: ProviderKind) -> String { "Use \(kind.displayName) in Ask AI" }
     static let betterHeader = "Better answers"
+    static let skipParatextHeader = "Book extras"
+    static let skipParatextTitle = "Skip intros and previews"
+    static let skipParatextNote = "Leaves out introductions, character lists, glossaries and next-book previews so Ask stays inside the story."
 
     // MARK: - 06 Default picker
 

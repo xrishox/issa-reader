@@ -3,6 +3,7 @@ import GRDB
 import IssaCore
 import IssaEPUB
 import IssaRender
+import os
 
 /// One book's searchable text, on disk, bounded by where the reader has got to.
 ///
@@ -23,6 +24,9 @@ public actor AskIndexStore {
     public static func defaultDirectory() -> URL { StorageRoot.directory("Ask") }
 
     private let directory: URL
+    /// Whether search-time front- and back-matter paratext filtering is active.
+    /// Default off; toggled synchronously from Settings › Ask AI with zero index rebuild.
+    private let paratextFilteringEnabled: OSAllocatedUnfairLock<Bool>
     /// Open handles, keyed by book, each remembering the file it was opened
     /// for. A reader asks several questions in a row about one book;
     /// re-opening the file each time is pure cost.
@@ -58,6 +62,7 @@ public actor AskIndexStore {
     private struct OpenIndex {
         let queue: DatabaseQueue
         let identity: FileIdentity
+        var frontMatterSpines: FrontMatterClassifier.Classification
     }
 
     /// Which file, as the file system means it — not which path.
@@ -80,8 +85,15 @@ public actor AskIndexStore {
         }
     }
 
-    public init(directory: URL? = nil) {
+    public init(directory: URL? = nil, paratextFilteringEnabled: Bool = false) {
         self.directory = directory ?? Self.defaultDirectory()
+        self.paratextFilteringEnabled = OSAllocatedUnfairLock(initialState: paratextFilteringEnabled)
+    }
+
+    /// Turns search-time paratext filtering on or off immediately, without
+    /// rebuilding any index.
+    public nonisolated func setParatextFilteringEnabled(_ enabled: Bool) {
+        paratextFilteringEnabled.withLock { $0 = enabled }
     }
 
     // MARK: - Locations
@@ -145,6 +157,7 @@ public actor AskIndexStore {
             // is the case: SQLite opens it happily as an empty database and
             // `storedKey` then throws "no such table: meta".
             if let queue = try? queue(for: uuid), (try? Self.storedKey(in: queue)) == key {
+                try? ensureFrontMatterSpines(for: source, in: queue)
                 return false
             }
             // One build per book at a time. Two name the same
@@ -264,6 +277,7 @@ public actor AskIndexStore {
                 try Self.insert(parsed, into: queue)
             }
             try Task.checkCancellation()
+            _ = try Self.classifyAndStoreFrontMatter(package: source.package, in: queue)
             try Self.stamp(key, into: queue)
             // Close before renaming: SQLite keeps -wal and -shm beside the file
             // and a rename with the handle open strands them under the old name.
@@ -533,11 +547,15 @@ public actor AskIndexStore {
         terms: QueryTerms, in bookUUID: String, before boundary: ReadingBoundary, limit: Int = 40,
     ) throws -> [RetrievedPassage] {
         guard let queue = try queue(for: bookUUID) else { return [] }
-        return try Self.retrieve(terms: terms, before: boundary, limit: limit, in: queue)
+        let hidden = hiddenFrontMatter(in: bookUUID, before: boundary)
+        return try Self.retrieve(
+            terms: terms, before: boundary, limit: limit, excluding: hidden, in: queue,
+        )
     }
 
     static func retrieve(
-        terms: QueryTerms, before boundary: ReadingBoundary, limit: Int, in queue: DatabaseQueue,
+        terms: QueryTerms, before boundary: ReadingBoundary, limit: Int,
+        excluding hidden: [Int] = [], in queue: DatabaseQueue,
     ) throws -> [RetrievedPassage] {
         // `FTSQuery.any`, not `FTS5Pattern(matchingAnyTokenIn:)`, which runs the
         // ASCII tokeniser over what it is handed: "jean'luc" went in as one
@@ -546,7 +564,8 @@ public actor AskIndexStore {
         // an apostrophe or a hyphen is a phrase rather than an accident.
         guard let pattern = FTSQuery.any(terms.searchTokens) else { return [] }
         return try passages(
-            matching: pattern, before: boundary, order: .relevance, limit: limit, in: queue,
+            matching: pattern, before: boundary, order: .relevance, limit: limit,
+            excluding: hidden, in: queue,
         )
     }
 
@@ -567,8 +586,10 @@ public actor AskIndexStore {
         limit: Int,
     ) throws -> [RetrievedPassage] {
         guard let queue = try queue(for: bookUUID) else { return [] }
+        let hidden = hiddenFrontMatter(in: bookUUID, before: boundary)
         return try Self.passages(
-            matching: pattern, before: boundary, order: order, limit: limit, in: queue,
+            matching: pattern, before: boundary, order: order, limit: limit,
+            excluding: hidden, in: queue,
         )
     }
 
@@ -577,22 +598,34 @@ public actor AskIndexStore {
         before boundary: ReadingBoundary,
         order: PassageOrder,
         limit: Int,
+        excluding hidden: [Int] = [],
         in queue: DatabaseQueue,
     ) throws -> [RetrievedPassage] {
         try queue.read { db in
-            try bounded(pattern, before: boundary, order: Scan(order), limit: limit, in: db)
+            try bounded(
+                pattern, before: boundary, order: Scan(order), limit: limit,
+                excluding: hidden, in: db,
+            )
         }
     }
 
     /// The reading boundary, as SQL: everything in an earlier spine item, and
-    /// in the reader's own spine item whatever starts before their offset.
+    /// in the reader's own spine item whatever starts before their offset,
+    /// minus any front-matter spine items the reader has moved past and any
+    /// classified back-matter spine items.
     ///
     /// The top spoiler invariant, written once. The passage queries and the
     /// name table both read it — the name table with its first mention in
     /// place of a passage's start, which is the same question asked of a
     /// person rather than a paragraph. Binds `:spine` and `:offset`.
-    static func readClause(spine: String, offset: String) -> String {
-        "(\(spine) < :spine OR (\(spine) = :spine AND \(offset) < :offset))"
+    static func readClause(spine: String, offset: String, excluding hidden: [Int] = []) -> String {
+        let upper = "(\(spine) < :spine OR (\(spine) = :spine AND \(offset) < :offset))"
+        guard !hidden.isEmpty else { return upper }
+        // Integers only, so nothing to quote. `hidden` holds front-matter
+        // spines strictly behind the reader (so a reader standing inside a
+        // front introduction can still ask about it) plus back-matter spines.
+        let list = hidden.map(String.init).joined(separator: ",")
+        return "(\(upper) AND \(spine) NOT IN (\(list)))"
     }
 
     /// The orders a bounded read can come back in: the two a caller can ask
@@ -635,7 +668,7 @@ public actor AskIndexStore {
     /// - Parameter pattern: nil for every passage, which is a recap.
     static func bounded(
         _ pattern: FTS5Pattern?, before boundary: ReadingBoundary, order: Scan, limit: Int,
-        in db: Database,
+        excluding hidden: [Int] = [], in db: Database,
     ) throws -> [RetrievedPassage] {
         precondition(pattern != nil || order != .relevance, "bm25 needs a pattern")
         let matching = pattern == nil ? "" : """
@@ -649,7 +682,7 @@ public actor AskIndexStore {
                    \(order.score) AS score
             FROM passage
             \(pattern == nil ? "WHERE" : matching)
-              \(readClause(spine: "passage.spineIndex", offset: "passage.start"))
+              \(readClause(spine: "passage.spineIndex", offset: "passage.start", excluding: hidden))
             ORDER BY \(order.clause)
             LIMIT :limit
             """)
@@ -709,7 +742,8 @@ public actor AskIndexStore {
         in bookUUID: String, before boundary: ReadingBoundary, limit: Int,
     ) throws -> [RetrievedPassage] {
         guard let queue = try queue(for: bookUUID) else { return [] }
-        return try Self.recapPassages(before: boundary, limit: limit, in: queue)
+        let hidden = hiddenFrontMatter(in: bookUUID, before: boundary)
+        return try Self.recapPassages(before: boundary, limit: limit, excluding: hidden, in: queue)
     }
 
     // MARK: - Semantic Span Storage
@@ -851,7 +885,8 @@ public actor AskIndexStore {
     }
 
     private static func nextPendingSpans(
-        modelID: String, scope: EmbeddingScope, limit: Int, in queue: DatabaseQueue,
+        modelID: String, scope: EmbeddingScope, limit: Int,
+        excluding hidden: [Int] = [], in queue: DatabaseQueue,
     ) throws -> [PendingSpan] {
         try queue.read { db in
             guard try db.tableExists("embed_span") else { return [] }
@@ -867,11 +902,13 @@ public actor AskIndexStore {
             case .all:
                 predicate = ""
             }
+            let exclusion = hidden.isEmpty ? ""
+                : " AND spineIndex NOT IN (\(hidden.map(String.init).joined(separator: ",")))"
             args.append(limit)
             let rows = try Row.fetchAll(db, sql: """
                 SELECT id, spineIndex, startOrdinal, endOrdinal
                 FROM embed_span
-                WHERE model = ? AND vec IS NULL\(predicate)
+                WHERE model = ? AND vec IS NULL\(predicate)\(exclusion)
                 ORDER BY spineIndex, spanOrdinal
                 LIMIT ?
                 """, arguments: StatementArguments(args))
@@ -1020,26 +1057,30 @@ public actor AskIndexStore {
         if ensureSpans {
             try Self.populateEmbedSpans(modelID: modelID, in: queue)
         }
+        let hidden = upToSpine.map { hiddenFrontMatter(in: bookUUID, beforeSpine: $0) }
+            ?? allHiddenParatext(in: bookUUID)
+        let exclusion = hidden.isEmpty ? ""
+            : " AND spineIndex NOT IN (\(hidden.map(String.init).joined(separator: ",")))"
         return try queue.read { db in
             guard try db.tableExists("embed_span") else { return (0, 0) }
             let total: Int
             let done: Int
             if let upToSpine {
                 total = try Int.fetchOne(
-                    db, sql: "SELECT COUNT(*) FROM embed_span WHERE model = ? AND spineIndex <= ?",
+                    db, sql: "SELECT COUNT(*) FROM embed_span WHERE model = ? AND spineIndex <= ?\(exclusion)",
                     arguments: [modelID, upToSpine],
                 ) ?? 0
                 done = try Int.fetchOne(
-                    db, sql: "SELECT COUNT(*) FROM embed_span WHERE model = ? AND spineIndex <= ? AND vec IS NOT NULL",
+                    db, sql: "SELECT COUNT(*) FROM embed_span WHERE model = ? AND spineIndex <= ? AND vec IS NOT NULL\(exclusion)",
                     arguments: [modelID, upToSpine],
                 ) ?? 0
             } else {
                 total = try Int.fetchOne(
-                    db, sql: "SELECT COUNT(*) FROM embed_span WHERE model = ?",
+                    db, sql: "SELECT COUNT(*) FROM embed_span WHERE model = ?\(exclusion)",
                     arguments: [modelID],
                 ) ?? 0
                 done = try Int.fetchOne(
-                    db, sql: "SELECT COUNT(*) FROM embed_span WHERE model = ? AND vec IS NOT NULL",
+                    db, sql: "SELECT COUNT(*) FROM embed_span WHERE model = ? AND vec IS NOT NULL\(exclusion)",
                     arguments: [modelID],
                 ) ?? 0
             }
@@ -1075,8 +1116,15 @@ public actor AskIndexStore {
         else { return 0 }
 
         try Self.populateEmbedSpans(modelID: embedder.modelID, in: activeQueue)
+        let hidden: [Int] = switch scope {
+        case let .upToSpine(upToSpine):
+            hiddenFrontMatter(in: bookUUID, beforeSpine: upToSpine)
+        case .afterSpine, .all:
+            allHiddenParatext(in: bookUUID)
+        }
         let batch = try Self.nextPendingSpans(
-            modelID: embedder.modelID, scope: scope, limit: max(1, maxSpans), in: activeQueue,
+            modelID: embedder.modelID, scope: scope, limit: max(1, maxSpans),
+            excluding: hidden, in: activeQueue,
         )
         if batch.isEmpty { return 0 }
 
@@ -1199,9 +1247,11 @@ public actor AskIndexStore {
             allSpans = loaded
         }
 
+        let hidden = Set(hiddenFrontMatter(in: bookUUID, before: boundary))
         return allSpans.filter {
-            $0.spineIndex < boundary.spineIndex
-                || ($0.spineIndex == boundary.spineIndex && $0.startOffset < boundary.charOffset)
+            !hidden.contains($0.spineIndex)
+                && ($0.spineIndex < boundary.spineIndex
+                    || ($0.spineIndex == boundary.spineIndex && $0.startOffset < boundary.charOffset))
         }
     }
 
@@ -1213,6 +1263,7 @@ public actor AskIndexStore {
         before boundary: ReadingBoundary,
     ) throws -> [PassageRanker.Ranked] {
         guard !selected.isEmpty, let queue = try queue(for: bookUUID) else { return [] }
+        let hidden = hiddenFrontMatter(in: bookUUID, before: boundary)
         return try queue.read { db in
             var result: [PassageRanker.Ranked] = []
             result.reserveCapacity(selected.count)
@@ -1222,7 +1273,7 @@ public actor AskIndexStore {
                     SELECT spineIndex, ordinal, start, end, words, text, 0.0 AS score
                     FROM passage
                     WHERE spineIndex = :sp AND ordinal >= :sOrd AND ordinal <= :eOrd
-                      AND \(Self.readClause(spine: "spineIndex", offset: "start"))
+                      AND \(Self.readClause(spine: "spineIndex", offset: "start", excluding: hidden))
                     ORDER BY ordinal
                     """, arguments: [
                         "sp": span.spineIndex, "sOrd": span.startOrdinal, "eOrd": span.endOrdinal,
@@ -1294,11 +1345,15 @@ public actor AskIndexStore {
     }
 
     static func recapPassages(
-        before boundary: ReadingBoundary, limit: Int, in queue: DatabaseQueue,
+        before boundary: ReadingBoundary, limit: Int,
+        excluding hidden: [Int] = [], in queue: DatabaseQueue,
     ) throws -> [RetrievedPassage] {
         try queue.read { db in
             // Back into reading order: a recap read backwards is a worse recap.
-            try bounded(nil, before: boundary, order: .newestFirst, limit: limit, in: db)
+            try bounded(
+                nil, before: boundary, order: .newestFirst, limit: limit,
+                excluding: hidden, in: db,
+            )
                 .sorted { ($0.passage.spineIndex, $0.passage.ordinal)
                     < ($1.passage.spineIndex, $1.passage.ordinal) }
         }
@@ -1332,11 +1387,13 @@ public actor AskIndexStore {
         _ words: [String], in bookUUID: String, before boundary: ReadingBoundary,
     ) throws -> [String] {
         guard let queue = try queue(for: bookUUID) else { return words }
-        return try Self.unmetWords(words, before: boundary, in: queue)
+        let hidden = hiddenFrontMatter(in: bookUUID, before: boundary)
+        return try Self.unmetWords(words, before: boundary, excluding: hidden, in: queue)
     }
 
     static func unmetWords(
-        _ words: [String], before boundary: ReadingBoundary, in queue: DatabaseQueue,
+        _ words: [String], before boundary: ReadingBoundary,
+        excluding hidden: [Int] = [], in queue: DatabaseQueue,
     ) throws -> [String] {
         try queue.read { db in
             try words.filter { word in
@@ -1353,7 +1410,8 @@ public actor AskIndexStore {
                 // one, and is the straddling passage only when nothing earlier
                 // matches. No match at all, or one the cut emptied, is unmet.
                 guard let first = try bounded(
-                    pattern, before: boundary, order: .bookOrder, limit: 1, in: db,
+                    pattern, before: boundary, order: .bookOrder, limit: 1,
+                    excluding: hidden, in: db,
                 ).first else { return true }
                 guard first.isTruncated else { return false }
                 // The match may sit in the unread tail the cut removed.
@@ -1391,11 +1449,13 @@ public actor AskIndexStore {
         in bookUUID: String, before boundary: ReadingBoundary, limit: Int = 5,
     ) throws -> [String] {
         guard let queue = try queue(for: bookUUID) else { return [] }
-        return try Self.topNames(before: boundary, limit: limit, in: queue)
+        let hidden = hiddenFrontMatter(in: bookUUID, before: boundary)
+        return try Self.topNames(before: boundary, limit: limit, excluding: hidden, in: queue)
     }
 
     static func topNames(
-        before boundary: ReadingBoundary, limit: Int, in queue: DatabaseQueue,
+        before boundary: ReadingBoundary, limit: Int,
+        excluding hidden: [Int] = [], in queue: DatabaseQueue,
     ) throws -> [String] {
         // Grouped by the folded key in SQL, then folded to one spelling in
         // Swift. The SQL alone cannot do the second half: choosing between
@@ -1404,7 +1464,7 @@ public actor AskIndexStore {
         let rows = try queue.read { db in
             try Row.fetchAll(db, sql: """
                 SELECT name, nameKey, SUM(mentions) AS mentions FROM name
-                WHERE \(readClause(spine: "spineIndex", offset: "firstOffset"))
+                WHERE \(readClause(spine: "spineIndex", offset: "firstOffset", excluding: hidden))
                 GROUP BY nameKey, name
                 """, arguments: [
                 "spine": boundary.spineIndex, "offset": boundary.charOffset,
@@ -1552,8 +1612,107 @@ public actor AskIndexStore {
         if let cached = open[bookUUID], cached.identity == identity { return cached.queue }
         clearSpanCache(for: bookUUID)
         let queue = try Self.openQueue(at: url)
-        open[bookUUID] = OpenIndex(queue: queue, identity: identity)
+        let frontMatter = (try? Self.storedFrontMatterSpines(in: queue)) ?? .empty
+        open[bookUUID] = OpenIndex(queue: queue, identity: identity, frontMatterSpines: frontMatter)
         return queue
+    }
+
+    // MARK: - Paratext skip list
+
+    /// Paratext spine indices hidden for queries at `boundary`: front-matter
+    /// spines strictly behind `boundary.spineIndex` plus all back-matter spines.
+    private func hiddenFrontMatter(in bookUUID: String, before boundary: ReadingBoundary) -> [Int] {
+        hiddenFrontMatter(in: bookUUID, beforeSpine: boundary.spineIndex)
+    }
+
+    private func hiddenFrontMatter(in bookUUID: String, beforeSpine spineIndex: Int) -> [Int] {
+        guard paratextFilteringEnabled.withLock({ $0 }),
+              let classification = open[bookUUID]?.frontMatterSpines,
+              !classification.isEmpty else {
+            return []
+        }
+        return classification.hidden(atSpine: spineIndex)
+    }
+
+    private func allHiddenParatext(in bookUUID: String) -> [Int] {
+        guard paratextFilteringEnabled.withLock({ $0 }),
+              let classification = open[bookUUID]?.frontMatterSpines,
+              !classification.isEmpty else {
+            return []
+        }
+        return classification.all
+    }
+
+    /// Lazily ensures `meta['frontMatterSpines']` matches the current classifier
+    /// version without rebuilding the index or touching `embed_span`.
+    private func ensureFrontMatterSpines(for source: BookSource, in queue: DatabaseQueue) throws {
+        if let raw = try Self.rawFrontMatterSpines(in: queue),
+           let decoded = FrontMatterClassifier.decode(raw) {
+            open[source.bookUUID]?.frontMatterSpines = decoded
+            return
+        }
+        let classification = try Self.classifyAndStoreFrontMatter(package: source.package, in: queue)
+        open[source.bookUUID]?.frontMatterSpines = classification
+    }
+
+    static func classifyAndStoreFrontMatter(
+        package: EPUBPackage, in queue: DatabaseQueue,
+    ) throws -> FrontMatterClassifier.Classification {
+        let candidates = FrontMatterClassifier.candidateSpinesNeedingText(package: package)
+        let openingText = try openingTextBySpine(candidates, in: queue)
+        let classification = FrontMatterClassifier.classify(package: package, openingText: openingText)
+        let encoded = FrontMatterClassifier.encode(classification)
+        try queue.write { db in
+            try db.execute(
+                sql: "INSERT OR REPLACE INTO meta(key, value) VALUES ('frontMatterSpines', ?)",
+                arguments: [encoded],
+            )
+        }
+        return classification
+    }
+
+    static func rawFrontMatterSpines(in queue: DatabaseQueue) throws -> String? {
+        try queue.read { db in
+            try String.fetchOne(
+                db, sql: "SELECT value FROM meta WHERE key = 'frontMatterSpines'",
+            )
+        }
+    }
+
+    static func storedFrontMatterSpines(in queue: DatabaseQueue) throws -> FrontMatterClassifier.Classification {
+        guard let raw = try rawFrontMatterSpines(in: queue),
+              let decoded = FrontMatterClassifier.decode(raw)
+        else { return .empty }
+        return decoded
+    }
+
+    /// Reads up to `FrontMatterClassifier.openingTextLimit` characters of early
+    /// passage text per candidate spine straight from SQLite (zero ZIP inflation).
+    static func openingTextBySpine(_ spines: [Int], in queue: DatabaseQueue) throws -> [Int: String] {
+        guard !spines.isEmpty else { return [:] }
+        let list = spines.sorted().map(String.init).joined(separator: ",")
+        let rows = try queue.read { db in
+            try Row.fetchAll(db, sql: """
+                SELECT spineIndex, text
+                FROM passage
+                WHERE spineIndex IN (\(list)) AND ordinal < 4
+                ORDER BY spineIndex, ordinal
+                """)
+        }
+        var grouped: [Int: [String]] = [:]
+        for row in rows {
+            let spineIndex: Int = row["spineIndex"]
+            let text: String = row["text"]
+            grouped[spineIndex, default: []].append(text)
+        }
+        var result: [Int: String] = [:]
+        result.reserveCapacity(grouped.count)
+        for (spineIndex, parts) in grouped {
+            result[spineIndex] = String(
+                parts.joined(separator: "\n").prefix(FrontMatterClassifier.openingTextLimit),
+            )
+        }
+        return result
     }
 
     static func openQueue(at url: URL) throws -> DatabaseQueue {
