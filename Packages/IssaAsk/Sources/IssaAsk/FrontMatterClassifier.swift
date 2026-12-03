@@ -738,7 +738,7 @@ public enum FrontMatterClassifier: Sendable {
     }
 
     /// First spine whose preceding cumulative weight reaches 50% of total book weight.
-    private static func backScanStart(weights: [Double]) -> Int {
+    static func backScanStart(weights: [Double]) -> Int {
         let total = weights.reduce(0, +)
         guard total > 0, weights.count > 2 else { return weights.count }
         let half = total * 0.50

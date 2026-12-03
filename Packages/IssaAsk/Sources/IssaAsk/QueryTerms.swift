@@ -314,14 +314,15 @@ public struct QueryTerms: Sendable, Hashable {
     }
 
     /// Splits a whitespace-delimited question token on unspaced word-joining
-    /// punctuation (`—`, `–`, `―`, `/`, `:`) so compounds like
-    /// `"Anyway—Cheshire?"`, `"friend/Cheshire?"`, or `"note:Cheshire?"` cannot
-    /// hide an unread name behind a skipped opener or lowercase prefix.
+    /// punctuation (`—`, `–`, `―`, `/`, `:`, `,`, `;`) so compounds like
+    /// `"Anyway—Cheshire?"`, `"Anyway,Gatsby's"`, `"Hold on,Voldemort?"`,
+    /// `"friend/Cheshire?"`, or `"note:Cheshire?"` neither probe a skipped
+    /// opener nor hide an unread name behind a lowercase prefix.
     static func splitQuestionWord(_ word: Substring) -> [(text: String, opensNext: Bool)] {
         var result: [(text: String, opensNext: Bool)] = []
         var current = ""
         for ch in word {
-            if ch == "—" || ch == "–" || ch == "―" || ch == "/" || ch == ":" {
+            if ch == "—" || ch == "–" || ch == "―" || ch == "/" || ch == ":" || ch == "," || ch == ";" {
                 let opens = (ch == "—" || ch == ":")
                 if !current.isEmpty {
                     result.append((current, opens))
@@ -532,6 +533,7 @@ public struct QueryTerms: Sendable, Hashable {
         "remind", "give", "list", "show", "compare", "connect", "define",
         "distinguish", "identify", "outline", "reconsider", "recount", "say",
         "talk", "remember", "recall", "help", "name", "find", "please",
+        "catch", "refresh",
         "whats", "whos", "wheres", "hows", "whys", "wait", "okay",
     ]
 
@@ -539,7 +541,8 @@ public struct QueryTerms: Sendable, Hashable {
     /// Short on purpose: a long list here is a long list of things a book can
     /// spoil.
     static let capitalisedNonNames: Set<String> = [
-        "chapter", "section", "part", "book", "volume", "page",
+        "chapter", "chapters", "section", "sections", "part", "parts",
+        "book", "books", "volume", "volumes", "page", "pages",
         "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
         "january", "february", "march", "april", "june", "july",
         "august", "september", "october", "november", "december",
@@ -606,8 +609,12 @@ public struct QueryTerms: Sendable, Hashable {
             .filter { !$0.isEmpty }
             .joined(separator: " ")
         guard collapsed.count > maximumQuestionLength else { return collapsed }
-        return String(collapsed.prefix(maximumQuestionLength))
-            .trimmingCharacters(in: .whitespaces)
+        let cut = collapsed.index(collapsed.startIndex, offsetBy: maximumQuestionLength)
+        let prefix = collapsed[..<cut]
+        if collapsed[cut] != " ", let space = prefix.lastIndex(of: " "), space > prefix.startIndex {
+            return String(prefix[..<space])
+        }
+        return String(prefix).trimmingCharacters(in: .whitespaces)
     }
 
     /// Lowercased word tokens, apostrophes and hyphens kept inside a word.

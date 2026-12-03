@@ -42,7 +42,12 @@ public actor AskIndexStore {
 
     private var spanVectorCache: [SpanCacheKey: [EmbeddedSpan]] = [:]
     private var spanCacheOrder: [SpanCacheKey] = []
-    private static let maxCachedSpanBooks = 2
+    /// Default book cap keeps single-book RAM identical to upstream; raised
+    /// transiently by `reserveSpanCache(books:)` during a series session and
+    /// trimmed back on sheet dismiss or backgrounding.
+    private static let defaultCachedSpanBooks = 2
+    private static let maxCachedSpanBytes = 80_000_000
+    private var spanCacheBookLimit = defaultCachedSpanBooks
 
     /// Books with an `ensureEmbeddings` pass currently in flight, mirroring
     /// `building` so a background indexing pass and a live question's inline
@@ -62,7 +67,9 @@ public actor AskIndexStore {
     private struct OpenIndex {
         let queue: DatabaseQueue
         let identity: FileIdentity
-        var frontMatterSpines: FrontMatterClassifier.Classification
+        /// `nil` when classification has not yet succeeded or failed to decode,
+        /// distinguishing "unclassified" from "classified with nothing to hide".
+        var frontMatterSpines: FrontMatterClassifier.Classification?
     }
 
     /// Which file, as the file system means it — not which path.
@@ -85,7 +92,7 @@ public actor AskIndexStore {
         }
     }
 
-    public init(directory: URL? = nil, paratextFilteringEnabled: Bool = false) {
+    public init(directory: URL? = nil, paratextFilteringEnabled: Bool = true) {
         self.directory = directory ?? Self.defaultDirectory()
         self.paratextFilteringEnabled = OSAllocatedUnfairLock(initialState: paratextFilteringEnabled)
     }
@@ -545,17 +552,25 @@ public actor AskIndexStore {
     ///   rather than remembered, for the reason `queue(for:)` gives.
     public func retrieve(
         terms: QueryTerms, in bookUUID: String, before boundary: ReadingBoundary, limit: Int = 40,
+        skipsParatext: Bool? = nil,
+        extraHiddenSpines: Set<Int>? = nil,
     ) throws -> [RetrievedPassage] {
-        guard let queue = try queue(for: bookUUID) else { return [] }
-        let hidden = hiddenFrontMatter(in: bookUUID, before: boundary)
+        guard let queue = try queue(
+            for: bookUUID, skipsParatext: skipsParatext, extraHiddenSpines: extraHiddenSpines,
+        ) else { return [] }
+        let hidden = hiddenFrontMatter(
+            in: bookUUID, before: boundary, skipsParatext: skipsParatext,
+            extraHiddenSpines: extraHiddenSpines,
+        )
         return try Self.retrieve(
-            terms: terms, before: boundary, limit: limit, excluding: hidden, in: queue,
+            terms: terms, before: boundary, limit: limit, excluding: hidden,
+            bookUUID: bookUUID, in: queue,
         )
     }
 
     static func retrieve(
         terms: QueryTerms, before boundary: ReadingBoundary, limit: Int,
-        excluding hidden: [Int] = [], in queue: DatabaseQueue,
+        excluding hidden: [Int] = [], bookUUID: String = "", in queue: DatabaseQueue,
     ) throws -> [RetrievedPassage] {
         // `FTSQuery.any`, not `FTS5Pattern(matchingAnyTokenIn:)`, which runs the
         // ASCII tokeniser over what it is handed: "jean'luc" went in as one
@@ -565,7 +580,7 @@ public actor AskIndexStore {
         guard let pattern = FTSQuery.any(terms.searchTokens) else { return [] }
         return try passages(
             matching: pattern, before: boundary, order: .relevance, limit: limit,
-            excluding: hidden, in: queue,
+            excluding: hidden, bookUUID: bookUUID, in: queue,
         )
     }
 
@@ -584,12 +599,19 @@ public actor AskIndexStore {
         before boundary: ReadingBoundary,
         order: PassageOrder = .relevance,
         limit: Int,
+        skipsParatext: Bool? = nil,
+        extraHiddenSpines: Set<Int>? = nil,
     ) throws -> [RetrievedPassage] {
-        guard let queue = try queue(for: bookUUID) else { return [] }
-        let hidden = hiddenFrontMatter(in: bookUUID, before: boundary)
+        guard let queue = try queue(
+            for: bookUUID, skipsParatext: skipsParatext, extraHiddenSpines: extraHiddenSpines,
+        ) else { return [] }
+        let hidden = hiddenFrontMatter(
+            in: bookUUID, before: boundary, skipsParatext: skipsParatext,
+            extraHiddenSpines: extraHiddenSpines,
+        )
         return try Self.passages(
             matching: pattern, before: boundary, order: order, limit: limit,
-            excluding: hidden, in: queue,
+            excluding: hidden, bookUUID: bookUUID, in: queue,
         )
     }
 
@@ -599,12 +621,13 @@ public actor AskIndexStore {
         order: PassageOrder,
         limit: Int,
         excluding hidden: [Int] = [],
+        bookUUID: String = "",
         in queue: DatabaseQueue,
     ) throws -> [RetrievedPassage] {
         try queue.read { db in
             try bounded(
                 pattern, before: boundary, order: Scan(order), limit: limit,
-                excluding: hidden, in: db,
+                excluding: hidden, bookUUID: bookUUID, in: db,
             )
         }
     }
@@ -638,6 +661,7 @@ public actor AskIndexStore {
             switch order {
             case .relevance: self = .relevance
             case .bookOrder: self = .bookOrder
+            case .newestFirst: self = .newestFirst
             }
         }
 
@@ -668,7 +692,7 @@ public actor AskIndexStore {
     /// - Parameter pattern: nil for every passage, which is a recap.
     static func bounded(
         _ pattern: FTS5Pattern?, before boundary: ReadingBoundary, order: Scan, limit: Int,
-        excluding hidden: [Int] = [], in db: Database,
+        excluding hidden: [Int] = [], bookUUID: String = "", in db: Database,
     ) throws -> [RetrievedPassage] {
         precondition(pattern != nil || order != .relevance, "bm25 needs a pattern")
         let matching = pattern == nil ? "" : """
@@ -691,7 +715,7 @@ public actor AskIndexStore {
         ]
         if let pattern { arguments += ["pattern": pattern] }
         return try Row.fetchAll(statement, arguments: arguments)
-            .compactMap { truncated($0, at: boundary) }
+            .compactMap { truncated($0, at: boundary, bookUUID: bookUUID) }
     }
 
     /// Turns a row into a passage, cutting the straddling one to what has
@@ -705,7 +729,9 @@ public actor AskIndexStore {
     /// rendered string the reader's page was laid out from, which is why the
     /// index parses with `ArchiveImageSource`. A passage cut to nothing is
     /// dropped rather than sent empty.
-    static func truncated(_ row: Row, at boundary: ReadingBoundary) -> RetrievedPassage? {
+    static func truncated(
+        _ row: Row, at boundary: ReadingBoundary, bookUUID: String = "",
+    ) -> RetrievedPassage? {
         let spineIndex: Int = row["spineIndex"]
         let start: Int = row["start"]
         let end: Int = row["end"]
@@ -713,6 +739,7 @@ public actor AskIndexStore {
         let passage = Passage(
             spineIndex: spineIndex, ordinal: row["ordinal"],
             start: start, end: end, words: row["words"], text: text,
+            bookUUID: bookUUID,
         )
         guard spineIndex == boundary.spineIndex, end > boundary.charOffset else {
             return RetrievedPassage(passage: passage, bm25: row["score"] ?? 0, isTruncated: false)
@@ -740,10 +767,19 @@ public actor AskIndexStore {
     /// compile rather than silently answering with a stale one.
     public func recapPassages(
         in bookUUID: String, before boundary: ReadingBoundary, limit: Int,
+        skipsParatext: Bool? = nil,
+        extraHiddenSpines: Set<Int>? = nil,
     ) throws -> [RetrievedPassage] {
-        guard let queue = try queue(for: bookUUID) else { return [] }
-        let hidden = hiddenFrontMatter(in: bookUUID, before: boundary)
-        return try Self.recapPassages(before: boundary, limit: limit, excluding: hidden, in: queue)
+        guard let queue = try queue(
+            for: bookUUID, skipsParatext: skipsParatext, extraHiddenSpines: extraHiddenSpines,
+        ) else { return [] }
+        let hidden = hiddenFrontMatter(
+            in: bookUUID, before: boundary, skipsParatext: skipsParatext,
+            extraHiddenSpines: extraHiddenSpines,
+        )
+        return try Self.recapPassages(
+            before: boundary, limit: limit, excluding: hidden, bookUUID: bookUUID, in: queue,
+        )
     }
 
     // MARK: - Semantic Span Storage
@@ -1052,13 +1088,23 @@ public actor AskIndexStore {
         modelID: String,
         upToSpine: Int? = nil,
         ensureSpans: Bool = false,
+        skipsParatext: Bool? = nil,
+        extraHiddenSpines: Set<Int>? = nil,
     ) throws -> (embedded: Int, total: Int) {
-        guard let queue = try queue(for: bookUUID) else { return (0, 0) }
+        guard let queue = try queue(
+            for: bookUUID, skipsParatext: skipsParatext, extraHiddenSpines: extraHiddenSpines,
+        ) else { return (0, 0) }
         if ensureSpans {
             try Self.populateEmbedSpans(modelID: modelID, in: queue)
         }
-        let hidden = upToSpine.map { hiddenFrontMatter(in: bookUUID, beforeSpine: $0) }
-            ?? allHiddenParatext(in: bookUUID)
+        let hidden = upToSpine.map {
+            hiddenFrontMatter(
+                in: bookUUID, beforeSpine: $0, skipsParatext: skipsParatext,
+                extraHiddenSpines: extraHiddenSpines,
+            )
+        } ?? allHiddenParatext(
+            in: bookUUID, skipsParatext: skipsParatext, extraHiddenSpines: extraHiddenSpines,
+        )
         let exclusion = hidden.isEmpty ? ""
             : " AND spineIndex NOT IN (\(hidden.map(String.init).joined(separator: ",")))"
         return try queue.read { db in
@@ -1212,8 +1258,12 @@ public actor AskIndexStore {
         in bookUUID: String,
         modelID: String,
         before boundary: ReadingBoundary,
+        skipsParatext: Bool? = nil,
+        extraHiddenSpines: Set<Int>? = nil,
     ) throws -> [EmbeddedSpan] {
-        guard let queue = try queue(for: bookUUID) else { return [] }
+        guard let queue = try queue(
+            for: bookUUID, skipsParatext: skipsParatext, extraHiddenSpines: extraHiddenSpines,
+        ) else { return [] }
         let cacheKey = SpanCacheKey(bookUUID: bookUUID, modelID: modelID)
         let allSpans: [EmbeddedSpan]
         if let cached = spanVectorCache[cacheKey] {
@@ -1247,7 +1297,10 @@ public actor AskIndexStore {
             allSpans = loaded
         }
 
-        let hidden = Set(hiddenFrontMatter(in: bookUUID, before: boundary))
+        let hidden = Set(hiddenFrontMatter(
+            in: bookUUID, before: boundary, skipsParatext: skipsParatext,
+            extraHiddenSpines: extraHiddenSpines,
+        ))
         return allSpans.filter {
             !hidden.contains($0.spineIndex)
                 && ($0.spineIndex < boundary.spineIndex
@@ -1261,9 +1314,18 @@ public actor AskIndexStore {
         _ selected: [(span: EmbeddedSpan, priority: Int)],
         in bookUUID: String,
         before boundary: ReadingBoundary,
+        skipsParatext: Bool? = nil,
+        extraHiddenSpines: Set<Int>? = nil,
     ) throws -> [PassageRanker.Ranked] {
-        guard !selected.isEmpty, let queue = try queue(for: bookUUID) else { return [] }
-        let hidden = hiddenFrontMatter(in: bookUUID, before: boundary)
+        guard !selected.isEmpty,
+              let queue = try queue(
+                  for: bookUUID, skipsParatext: skipsParatext, extraHiddenSpines: extraHiddenSpines,
+              )
+        else { return [] }
+        let hidden = hiddenFrontMatter(
+            in: bookUUID, before: boundary, skipsParatext: skipsParatext,
+            extraHiddenSpines: extraHiddenSpines,
+        )
         return try queue.read { db in
             var result: [PassageRanker.Ranked] = []
             result.reserveCapacity(selected.count)
@@ -1279,7 +1341,7 @@ public actor AskIndexStore {
                         "sp": span.spineIndex, "sOrd": span.startOrdinal, "eOrd": span.endOrdinal,
                         "spine": boundary.spineIndex, "offset": boundary.charOffset,
                     ])
-                let parts = rows.compactMap { Self.truncated($0, at: boundary) }
+                let parts = rows.compactMap { Self.truncated($0, at: boundary, bookUUID: bookUUID) }
                 guard !parts.isEmpty else { continue }
                 let joinedText = parts
                     .map { $0.passage.text.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -1296,6 +1358,7 @@ public actor AskIndexStore {
                     end: lastPassage.end,
                     words: PassageChunker.wordCount(joinedText),
                     text: joinedText,
+                    bookUUID: bookUUID,
                 )
                 let retrieved = RetrievedPassage(
                     passage: spanPassage,
@@ -1308,21 +1371,44 @@ public actor AskIndexStore {
         }
     }
 
-    /// Drops all decoded span vectors from memory (called on memory warnings).
+    /// Drops all decoded span vectors from memory (called on memory warnings
+    /// and when backgrounding with no active Ask job).
     public func clearAllSpanCaches() {
         spanVectorCache.removeAll()
         spanCacheOrder.removeAll()
+        spanCacheBookLimit = Self.defaultCachedSpanBooks
+    }
+
+    /// Raises the span vector cache book limit for an active series session
+    /// (bounded by `maxCachedSpanBytes`), avoiding per-question BLOB re-decoding.
+    public func reserveSpanCache(books: Int) {
+        spanCacheBookLimit = min(max(books, Self.defaultCachedSpanBooks), 16)
+    }
+
+    /// Trims decoded span vectors back to the idle single-book cap when an Ask
+    /// sheet closes or finishes in the background.
+    public func trimSpanCache() {
+        spanCacheBookLimit = Self.defaultCachedSpanBooks
+        while spanVectorCache.count > spanCacheBookLimit, let oldest = spanCacheOrder.first {
+            spanCacheOrder.removeFirst()
+            spanVectorCache.removeValue(forKey: oldest)
+        }
     }
 
     private func storeSpanCache(_ spans: [EmbeddedSpan], for key: SpanCacheKey) {
-        if spanVectorCache[key] == nil {
-            while spanVectorCache.count >= Self.maxCachedSpanBooks, let oldest = spanCacheOrder.first {
-                spanCacheOrder.removeFirst()
-                spanVectorCache.removeValue(forKey: oldest)
-            }
-        }
         spanVectorCache[key] = spans
         touchSpanCacheKey(key)
+        var totalBytes = spanVectorCache.values.reduce(0) { sum, list in
+            sum + list.reduce(0) { $0 + $1.vector.count * MemoryLayout<Float>.stride }
+        }
+        while (spanVectorCache.count > spanCacheBookLimit
+               || (totalBytes > Self.maxCachedSpanBytes && spanVectorCache.count > Self.defaultCachedSpanBooks)),
+              let oldest = spanCacheOrder.first, oldest != key {
+            spanCacheOrder.removeFirst()
+            if let removed = spanVectorCache.removeValue(forKey: oldest) {
+                totalBytes -= removed.reduce(0) { $0 + $1.vector.count * MemoryLayout<Float>.stride }
+            }
+        }
     }
 
     private func touchSpanCacheKey(_ key: SpanCacheKey) {
@@ -1346,17 +1432,101 @@ public actor AskIndexStore {
 
     static func recapPassages(
         before boundary: ReadingBoundary, limit: Int,
-        excluding hidden: [Int] = [], in queue: DatabaseQueue,
+        excluding hidden: [Int] = [], bookUUID: String = "", in queue: DatabaseQueue,
     ) throws -> [RetrievedPassage] {
         try queue.read { db in
             // Back into reading order: a recap read backwards is a worse recap.
             try bounded(
                 nil, before: boundary, order: .newestFirst, limit: limit,
-                excluding: hidden, in: db,
+                excluding: hidden, bookUUID: bookUUID, in: db,
             )
                 .sorted { ($0.passage.spineIndex, $0.passage.ordinal)
                     < ($1.passage.spineIndex, $1.passage.ordinal) }
         }
+    }
+
+    private static let nonStoryTailPrefixes: [String] = [
+        "appendix", "appendices", "glossary", "afterword", "author's note",
+        "authors note", "acknowledgment", "acknowledgement", "ars arcanum",
+        "terminology", "endnote", "dramatis personae", "newbery",
+        "about the book", "a guide for", "discussion guide",
+    ]
+
+    private static func isNonStoryTailHeading(_ raw: String) -> Bool {
+        let trimmed = raw
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .replacingOccurrences(of: "\u{2019}", with: "'")
+        return nonStoryTailPrefixes.contains { trimmed.hasPrefix($0) }
+    }
+
+    /// Trailing passages of the last substantial story chapter of a finished
+    /// book (strictly before any detected back-matter or appendix spine,
+    /// preserving real epilogues >= 300 words).
+    public func lastStoryRecapPassages(
+        in bookUUID: String, limit: Int, skipsParatext: Bool? = true,
+        extraHiddenSpines: Set<Int>? = nil,
+        package: EPUBPackage? = nil,
+    ) throws -> [RetrievedPassage] {
+        guard let queue = try queue(
+            for: bookUUID, skipsParatext: skipsParatext, extraHiddenSpines: extraHiddenSpines,
+        ) else { return [] }
+        let hidden = hiddenFrontMatter(
+            in: bookUUID, before: .endOfBook, skipsParatext: skipsParatext,
+            extraHiddenSpines: extraHiddenSpines,
+        )
+        let firstBack = open[bookUUID]?.frontMatterSpines?.back.min()
+        var maxSpine = firstBack.map { $0 - 1 } ?? ReadingBoundary.endOfBook.spineIndex
+        if let package {
+            let scanStart = FrontMatterClassifier.backScanStart(weights: package.spineWeights)
+            let indexByHref = Dictionary(
+                package.spine.enumerated().map { ($0.element.href, $0.offset) },
+                uniquingKeysWith: { first, _ in first },
+            )
+            for item in package.navigation where Self.isNonStoryTailHeading(item.title) {
+                let baseHref = item.href.split(separator: "#", maxSplits: 1).first.map(String.init) ?? item.href
+                if let spine = indexByHref[baseHref], spine >= scanStart, spine <= maxSpine {
+                    maxSpine = spine - 1
+                }
+            }
+        }
+        guard maxSpine >= 0 else { return [] }
+        let upperBoundary = ReadingBoundary(spineIndex: maxSpine, charOffset: .max)
+        let tailScanStart = package.map { FrontMatterClassifier.backScanStart(weights: $0.spineWeights) } ?? 0
+        let lastStorySpine: Int? = try queue.read { db in
+            let clause = Self.readClause(spine: "spineIndex", offset: "start", excluding: hidden)
+            let rows = try Row.fetchAll(db, sql: """
+                SELECT spineIndex, SUM(words) AS totalWords,
+                       (SELECT text FROM passage p2
+                        WHERE p2.spineIndex = passage.spineIndex
+                        ORDER BY p2.ordinal ASC LIMIT 1) AS firstText
+                FROM passage
+                WHERE \(clause)
+                GROUP BY spineIndex
+                ORDER BY spineIndex ASC
+                """, arguments: [
+                    "spine": upperBoundary.spineIndex,
+                    "offset": upperBoundary.charOffset,
+                ])
+            var cut = maxSpine
+            for row in rows {
+                let sp: Int = row["spineIndex"]
+                if sp >= tailScanStart,
+                   let first = row["firstText"] as String?,
+                   let line = first.split(whereSeparator: \.isNewline).first,
+                   Self.isNonStoryTailHeading(String(line)) {
+                    cut = sp - 1
+                    break
+                }
+            }
+            let eligible = rows.filter { ($0["spineIndex"] as Int) <= cut }
+            return eligible.last { ($0["totalWords"] as Int? ?? 0) >= 300 }?["spineIndex"]
+                ?? eligible.last?["spineIndex"]
+        }
+        let endBoundary = lastStorySpine.map { ReadingBoundary(spineIndex: $0, charOffset: .max) } ?? upperBoundary
+        return try Self.recapPassages(
+            before: endBoundary, limit: limit, excluding: hidden, bookUUID: bookUUID, in: queue,
+        )
     }
 
     /// Which of these words the book has not used yet.
@@ -1385,10 +1555,37 @@ public actor AskIndexStore {
     ///   one the other retrieval methods take: unknown means unmet means refuse.
     public func unmetWords(
         _ words: [String], in bookUUID: String, before boundary: ReadingBoundary,
+        skipsParatext: Bool? = nil,
+        extraHiddenSpines: Set<Int>? = nil,
     ) throws -> [String] {
-        guard let queue = try queue(for: bookUUID) else { return words }
-        let hidden = hiddenFrontMatter(in: bookUUID, before: boundary)
+        guard let queue = try queue(
+            for: bookUUID, skipsParatext: skipsParatext, extraHiddenSpines: extraHiddenSpines,
+        ) else { return words }
+        let hidden = hiddenFrontMatter(
+            in: bookUUID, before: boundary, skipsParatext: skipsParatext,
+            extraHiddenSpines: extraHiddenSpines,
+        )
         return try Self.unmetWords(words, before: boundary, excluding: hidden, in: queue)
+    }
+
+    /// Series-wide spoiler guard: a word is unmet only if it has appeared in
+    /// *neither* the current book before the reader's boundary *nor* any earlier
+    /// volume in `scope` (with paratext/next-book previews strictly excluded).
+    public func unmetWords(_ words: [String], in scope: AskScope) throws -> [String] {
+        guard !words.isEmpty else { return [] }
+        // Probe the current book first so the common case costs one index read.
+        var remaining = try unmetWords(
+            words, in: scope.current.bookUUID, before: scope.current.boundary,
+            skipsParatext: scope.current.skipsParatextOverride,
+        )
+        for volume in scope.earlier.reversed() where !remaining.isEmpty {
+            remaining = try unmetWords(
+                remaining, in: volume.bookUUID, before: volume.boundary,
+                skipsParatext: volume.skipsParatextOverride,
+                extraHiddenSpines: volume.extraHiddenSpines,
+            )
+        }
+        return remaining
     }
 
     static func unmetWords(
@@ -1447,10 +1644,52 @@ public actor AskIndexStore {
     /// first — the suggestion chip's whole input.
     public func topNames(
         in bookUUID: String, before boundary: ReadingBoundary, limit: Int = 5,
+        skipsParatext: Bool? = nil,
+        extraHiddenSpines: Set<Int>? = nil,
     ) throws -> [String] {
-        guard let queue = try queue(for: bookUUID) else { return [] }
-        let hidden = hiddenFrontMatter(in: bookUUID, before: boundary)
+        guard let queue = try queue(
+            for: bookUUID, skipsParatext: skipsParatext, extraHiddenSpines: extraHiddenSpines,
+        ) else { return [] }
+        let hidden = hiddenFrontMatter(
+            in: bookUUID, before: boundary, skipsParatext: skipsParatext,
+            extraHiddenSpines: extraHiddenSpines,
+        )
         return try Self.topNames(before: boundary, limit: limit, excluding: hidden, in: queue)
+    }
+
+    /// Union of bounded top names across every volume in `scope`, preserving
+    /// current-book names first and deduplicating by folded key.
+    public func topNames(in scope: AskScope, limit: Int = AskRetriever.Limits.knownNames) throws -> [String] {
+        guard scope.isSeries else {
+            return try topNames(
+                in: scope.current.bookUUID, before: scope.current.boundary,
+                limit: limit, skipsParatext: scope.current.skipsParatextOverride,
+            )
+        }
+        var seen: Set<String> = []
+        var merged: [String] = []
+        for volume in [scope.current] + scope.earlier.reversed() {
+            let names = (try? topNames(
+                in: volume.bookUUID, before: volume.boundary,
+                limit: limit, skipsParatext: volume.skipsParatextOverride,
+                extraHiddenSpines: volume.extraHiddenSpines,
+            )) ?? []
+            for name in names where seen.insert(NameFinder.Name.key(for: name)).inserted {
+                merged.append(name)
+            }
+        }
+        return merged
+    }
+
+    /// Union of whole-book name words across every volume in `scope` so lower-case
+    /// names from earlier books (or unread parts of the current book) are all
+    /// probed by the spoiler guard.
+    public func nameWords(in scope: AskScope) throws -> Set<String> {
+        var combined = try nameWords(in: scope.current.bookUUID)
+        for volume in scope.earlier {
+            combined.formUnion(try nameWords(in: volume.bookUUID))
+        }
+        return combined
     }
 
     static func topNames(
@@ -1612,35 +1851,263 @@ public actor AskIndexStore {
         if let cached = open[bookUUID], cached.identity == identity { return cached.queue }
         clearSpanCache(for: bookUUID)
         let queue = try Self.openQueue(at: url)
-        let frontMatter = (try? Self.storedFrontMatterSpines(in: queue)) ?? .empty
+        let frontMatter = try? Self.storedFrontMatterSpines(in: queue)
         open[bookUUID] = OpenIndex(queue: queue, identity: identity, frontMatterSpines: frontMatter)
+        return queue
+    }
+
+    /// Fail-closed wrapper for queries that force paratext filtering on
+    /// (`skipsParatext == true`, i.e. earlier series volumes): refuses to read
+    /// an index whose paratext classification is missing/stale OR whose
+    /// per-scope defense-in-depth guard set (`extraHiddenSpines`) was not computed.
+    private func queue(
+        for bookUUID: String,
+        skipsParatext: Bool?,
+        extraHiddenSpines: Set<Int>? = nil,
+    ) throws -> DatabaseQueue? {
+        guard let queue = try queue(for: bookUUID) else { return nil }
+        if skipsParatext == true,
+           open[bookUUID]?.frontMatterSpines == nil || extraHiddenSpines == nil {
+            return nil
+        }
         return queue
     }
 
     // MARK: - Paratext skip list
 
+    /// Whether `bookUUID` has a verified current-version paratext classification
+    /// loaded (validating on-disk file identity via `queue(for:)`).
+    public func isParatextClassified(in bookUUID: String) -> Bool {
+        guard (try? queue(for: bookUUID)) != nil else { return false }
+        return open[bookUUID]?.frontMatterSpines != nil
+    }
+
+    /// Computes value-captured defense-in-depth hidden spines for every earlier
+    /// volume in `scope` and returns a guarded `AskScope` (dropping any earlier
+    /// volume whose index cannot be opened, is unclassified, or looks like an
+    /// omnibus containing the current book).
+    ///
+    /// 1. Inert front pages before `storyStart` (cover/title/copyright).
+    /// 2. Tail cut from the first detected back-matter spine through end of file
+    ///    (clamped to `spineCount`, catching multi-chapter previews where
+    ///    `sweepPreviewRun` aborted or unlabelled previews after back matter).
+    /// 3. Mechanical Book-N overlap guard: collects normalised paragraph & line
+    ///    fingerprints from the current book's opening story chapters and hides
+    ///    any trailing spine (from byte-weight `backScanStart` onward) that
+    ///    matches — plus drops an omnibus volume if >= 2 earlier spines match.
+    public func guardingEarlierVolumes(in scope: AskScope) throws -> AskScope {
+        guard scope.isSeries else { return scope }
+        guard let currentQueue = try queue(for: scope.current.bookUUID) else {
+            throw AskFailure.indexFailed
+        }
+        let currentPackage = scope.current.source.package
+        let currentSpineCount = currentPackage.spine.count
+        let currentStoryStart = min(
+            BookIdentityScrubber.storyStart(package: currentPackage),
+            currentSpineCount,
+        )
+        let currentFront = open[scope.current.bookUUID]?.frontMatterSpines?.front ?? []
+        let substantialOpeningSpines: [Int] = try currentQueue.read { db in
+            let rows = try Row.fetchAll(db, sql: """
+                SELECT spineIndex FROM passage
+                WHERE spineIndex >= :start
+                GROUP BY spineIndex
+                HAVING SUM(words) >= 300
+                ORDER BY spineIndex ASC
+                """, arguments: ["start": currentStoryStart])
+            return rows.compactMap { row -> Int? in
+                let sp: Int = row["spineIndex"]
+                return currentFront.contains(sp) ? nil : sp
+            }.prefix(4).map { $0 }
+        }
+        let openingSpines: [Int] = if !substantialOpeningSpines.isEmpty {
+            substantialOpeningSpines
+        } else {
+            Array(currentStoryStart ..< min(currentSpineCount, currentStoryStart + 4))
+        }
+        var currentFingerprints: Set<String> = []
+        if !openingSpines.isEmpty {
+            let paragraphs = try Self.openingParagraphsBySpine(openingSpines, in: currentQueue)
+            for list in paragraphs.values {
+                for text in list {
+                    Self.insertOverlapFingerprints(of: text, into: &currentFingerprints)
+                }
+            }
+        }
+
+        var guardedEarlier: [AskScope.Volume] = []
+        var missing = scope.missingNumbers
+
+        for volume in scope.earlier {
+            guard let volQueue = try queue(for: volume.bookUUID),
+                  let classification = open[volume.bookUUID]?.frontMatterSpines
+            else {
+                if let n = volume.bookNumber { missing.append(n) }
+                continue
+            }
+            let spineCount = volume.source.package.spine.count
+            var extra: Set<Int> = []
+
+            // 1. Inert title/copyright pages before storyStart.
+            let storyStart = min(volume.earlierStoryStart, spineCount)
+            if storyStart > 0 {
+                for s in 0 ..< storyStart { extra.insert(s) }
+            }
+
+            // 2. Tail cut from first detected back-matter spine (clamped).
+            if let firstBack = classification.back.min() {
+                let start = min(max(firstBack, 0), spineCount)
+                if start < spineCount {
+                    for s in start ..< spineCount { extra.insert(s) }
+                }
+            }
+
+            // 3. Mechanical overlap guard against current book's opening story spines.
+            var isOmnibusContainingCurrent = false
+            if !currentFingerprints.isEmpty, spineCount >= 2 {
+                let allSpines = Array(0 ..< spineCount)
+                let paragraphs: [Int: [String]]
+                do {
+                    paragraphs = try Self.openingParagraphsBySpine(allSpines, in: volQueue)
+                } catch {
+                    if let n = volume.bookNumber { missing.append(n) }
+                    continue
+                }
+                let scanStart = min(
+                    FrontMatterClassifier.backScanStart(weights: volume.source.package.spineWeights),
+                    spineCount,
+                )
+                var preMidMatches = 0
+                var trailingMatches = 0
+                var firstTrailingMatch: Int?
+                for spine in allSpines {
+                    guard let list = paragraphs[spine],
+                          Self.matchesOverlapFingerprints(list, against: currentFingerprints)
+                    else { continue }
+                    if spine < scanStart {
+                        preMidMatches += 1
+                    } else {
+                        trailingMatches += 1
+                        if firstTrailingMatch == nil {
+                            firstTrailingMatch = spine
+                        }
+                    }
+                }
+                let weights = volume.source.package.spineWeights
+                let totalWeight = weights.reduce(0, +)
+                let tailWeightRatio: Double = if let firstOverlap = firstTrailingMatch,
+                                                 totalWeight > 0, firstOverlap < weights.count {
+                    weights[firstOverlap...].reduce(0, +) / totalWeight
+                } else {
+                    0
+                }
+                let tailSpines = firstTrailingMatch.map { spineCount - $0 } ?? 0
+                if preMidMatches >= 2 || (trailingMatches >= 2 && tailSpines >= 20 && tailWeightRatio > 0.12) {
+                    isOmnibusContainingCurrent = true
+                } else if let firstOverlap = firstTrailingMatch {
+                    for s in firstOverlap ..< spineCount { extra.insert(s) }
+                }
+            }
+
+            if isOmnibusContainingCurrent {
+                if let n = volume.bookNumber { missing.append(n) }
+                continue
+            }
+            guardedEarlier.append(volume.withExtraHiddenSpines(extra))
+        }
+
+        return AskScope(current: scope.current, earlier: guardedEarlier, missingNumbers: missing)
+    }
+
+    /// Inserts normalised 120-character fingerprints for both the whole passage
+    /// and each `\n`-separated line so prepended preview banners/headings never
+    /// shift the fingerprint away from the current book's prose.
+    static func insertOverlapFingerprints(of text: String, into set: inout Set<String>) {
+        if let fp = overlapFingerprint(text) { set.insert(fp) }
+        if text.contains("\n") {
+            for line in text.split(separator: "\n") {
+                if let fp = overlapFingerprint(String(line)) { set.insert(fp) }
+            }
+        }
+    }
+
+    private static func matchesOverlapFingerprints(
+        _ paragraphs: [String],
+        against target: Set<String>,
+    ) -> Bool {
+        for text in paragraphs {
+            if let fp = overlapFingerprint(text), target.contains(fp) { return true }
+            if text.contains("\n") {
+                for line in text.split(separator: "\n") {
+                    if let fp = overlapFingerprint(String(line)), target.contains(fp) { return true }
+                }
+            }
+        }
+        return false
+    }
+
+    /// Normalised 120-character paragraph fingerprint for overlap detection.
+    /// Requires at least 80 alphanumeric characters so short headings or epigraphs
+    /// never false-match across books.
+    static func overlapFingerprint(_ text: String) -> String? {
+        let folded = text
+            .folding(options: [.diacriticInsensitive, .caseInsensitive], locale: nil)
+            .split { !$0.isLetter && !$0.isNumber }
+            .joined(separator: " ")
+        guard folded.count >= 80 else { return nil }
+        return String(folded.prefix(120))
+    }
+
     /// Paratext spine indices hidden for queries at `boundary`: front-matter
     /// spines strictly behind `boundary.spineIndex` plus all back-matter spines.
-    private func hiddenFrontMatter(in bookUUID: String, before boundary: ReadingBoundary) -> [Int] {
-        hiddenFrontMatter(in: bookUUID, beforeSpine: boundary.spineIndex)
+    private func hiddenFrontMatter(
+        in bookUUID: String,
+        before boundary: ReadingBoundary,
+        skipsParatext: Bool? = nil,
+        extraHiddenSpines: Set<Int>? = nil,
+    ) -> [Int] {
+        hiddenFrontMatter(
+            in: bookUUID, beforeSpine: boundary.spineIndex, skipsParatext: skipsParatext,
+            extraHiddenSpines: extraHiddenSpines,
+        )
     }
 
-    private func hiddenFrontMatter(in bookUUID: String, beforeSpine spineIndex: Int) -> [Int] {
-        guard paratextFilteringEnabled.withLock({ $0 }),
-              let classification = open[bookUUID]?.frontMatterSpines,
-              !classification.isEmpty else {
-            return []
+    private func hiddenFrontMatter(
+        in bookUUID: String,
+        beforeSpine spineIndex: Int,
+        skipsParatext: Bool? = nil,
+        extraHiddenSpines: Set<Int>? = nil,
+    ) -> [Int] {
+        let enabled = skipsParatext ?? paratextFilteringEnabled.withLock { $0 }
+        guard enabled else { return [] }
+        var hidden: Set<Int> = []
+        if let classification = open[bookUUID]?.frontMatterSpines, !classification.isEmpty {
+            hidden.formUnion(classification.hidden(atSpine: spineIndex))
         }
-        return classification.hidden(atSpine: spineIndex)
+        // Defense-in-depth tail/overlap/front guards apply strictly on forced
+        // earlier-volume reads (`skipsParatext == true`), leaving single-book
+        // PR #21 behaviour untouched.
+        if skipsParatext == true, let extra = extraHiddenSpines {
+            hidden.formUnion(extra)
+        }
+        return hidden.sorted()
     }
 
-    private func allHiddenParatext(in bookUUID: String) -> [Int] {
-        guard paratextFilteringEnabled.withLock({ $0 }),
-              let classification = open[bookUUID]?.frontMatterSpines,
-              !classification.isEmpty else {
-            return []
+    private func allHiddenParatext(
+        in bookUUID: String,
+        skipsParatext: Bool? = nil,
+        extraHiddenSpines: Set<Int>? = nil,
+    ) -> [Int] {
+        let enabled = skipsParatext ?? paratextFilteringEnabled.withLock { $0 }
+        guard enabled else { return [] }
+        var hidden: Set<Int> = []
+        if let classification = open[bookUUID]?.frontMatterSpines, !classification.isEmpty {
+            hidden.formUnion(classification.all)
         }
-        return classification.all
+        if skipsParatext == true, let extra = extraHiddenSpines {
+            hidden.formUnion(extra)
+        }
+        return hidden.sorted()
     }
 
     /// Lazily ensures `meta['frontMatterSpines']` matches the current classifier
@@ -1679,16 +2146,16 @@ public actor AskIndexStore {
         }
     }
 
-    static func storedFrontMatterSpines(in queue: DatabaseQueue) throws -> FrontMatterClassifier.Classification {
+    static func storedFrontMatterSpines(in queue: DatabaseQueue) throws -> FrontMatterClassifier.Classification? {
         guard let raw = try rawFrontMatterSpines(in: queue),
               let decoded = FrontMatterClassifier.decode(raw)
-        else { return .empty }
+        else { return nil }
         return decoded
     }
 
-    /// Reads up to `FrontMatterClassifier.openingTextLimit` characters of early
-    /// passage text per candidate spine straight from SQLite (zero ZIP inflation).
-    static func openingTextBySpine(_ spines: [Int], in queue: DatabaseQueue) throws -> [Int: String] {
+    /// Reads the first four passages per candidate spine straight from SQLite
+    /// (zero ZIP inflation).
+    static func openingParagraphsBySpine(_ spines: [Int], in queue: DatabaseQueue) throws -> [Int: [String]] {
         guard !spines.isEmpty else { return [:] }
         let list = spines.sorted().map(String.init).joined(separator: ",")
         let rows = try queue.read { db in
@@ -1705,6 +2172,13 @@ public actor AskIndexStore {
             let text: String = row["text"]
             grouped[spineIndex, default: []].append(text)
         }
+        return grouped
+    }
+
+    /// Reads up to `FrontMatterClassifier.openingTextLimit` characters of early
+    /// passage text per candidate spine straight from SQLite (zero ZIP inflation).
+    static func openingTextBySpine(_ spines: [Int], in queue: DatabaseQueue) throws -> [Int: String] {
+        let grouped = try openingParagraphsBySpine(spines, in: queue)
         var result: [Int: String] = [:]
         result.reserveCapacity(grouped.count)
         for (spineIndex, parts) in grouped {
@@ -1818,11 +2292,14 @@ public enum PassageOrder: Sendable, Hashable {
     /// say who somebody is. Relevance order under the same cap keeps whichever
     /// three hundred paragraphs repeat the name most, which is the opposite.
     case bookOrder
+    /// Reverse reading order, newest read hit first.
+    case newestFirst
 
     var clause: String {
         switch self {
         case .relevance: "bm25(passage_fts)"
         case .bookOrder: "passage.spineIndex, passage.start"
+        case .newestFirst: "passage.spineIndex DESC, passage.ordinal DESC"
         }
     }
 
@@ -1835,7 +2312,7 @@ public enum PassageOrder: Sendable, Hashable {
     var score: String {
         switch self {
         case .relevance: "bm25(passage_fts)"
-        case .bookOrder: "0.0"
+        case .bookOrder, .newestFirst: "0.0"
         }
     }
 }

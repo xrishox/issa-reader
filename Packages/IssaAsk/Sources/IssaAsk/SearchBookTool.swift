@@ -20,8 +20,8 @@ public final class SearchBookTool: AskTool, Tool {
     }
 
     public let name = "searchBook"
-    public let description = BookSearchTool.description
-    public var toolDescription: String { description }
+    public var description: String { search.toolDescription }
+    public var toolDescription: String { search.toolDescription }
     public let callLimit = 2
 
     public static let exhausted = BookSearchTool.exhausted
@@ -37,8 +37,15 @@ public final class SearchBookTool: AskTool, Tool {
     public init(
         store: AskIndexStore, bookUUID: String, boundary: ReadingBoundary,
         render: @escaping @Sendable (Passage) -> String = { $0.displayText },
+        scope: AskScope? = nil,
     ) {
-        search = BookSearchTool(store: store, bookUUID: bookUUID, boundary: boundary, render: render)
+        search = BookSearchTool(
+            store: store, bookUUID: bookUUID, boundary: boundary, render: render, scope: scope,
+        )
+    }
+
+    func setScope(_ scope: AskScope?) {
+        search.setScope(scope)
     }
 
     public func beginGeneration(numberingFrom firstOrdinal: Int) async {

@@ -313,13 +313,13 @@ public enum AskAnswerParser {
     /// and a footer the parser did not recognise stayed in the text as prose:
     /// the sentinel was stripped from in front of it and "Sources: none" was
     /// left as the answer.
-    static let citationWords: Set<String> = ["and", "section", "sections", "none"]
+    static let citationWords: Set<String> = ["and", "book", "books", "section", "sections", "none"]
 
     /// …and the ones that introduce a chapter rather than a citation, so the
     /// number after them is not an ordinal. One list, read by both
     /// `isCitationTail` and `ordinals`, because when they disagreed a footer
     /// reading "(Sections 3)" was accepted whole and its 3 became a citation.
-    static let chapterWords: Set<String> = ["section", "sections"]
+    static let chapterWords: Set<String> = ["book", "books", "section", "sections"]
 
     /// Whether what follows the label reads as citations and nothing else.
     static func isCitationTail(_ tail: some StringProtocol) -> Bool {

@@ -287,6 +287,42 @@ public struct SeriesMembership: Codable, Hashable, Sendable, Identifiable {
     public var updatedAt: FlexibleDate?
 
     public var id: String { uuid }
+
+    public init(
+        uuid: String,
+        name: String,
+        featured: Bool? = nil,
+        position: Double? = nil,
+        createdAt: FlexibleDate? = nil,
+        updatedAt: FlexibleDate? = nil,
+    ) {
+        self.uuid = uuid
+        self.name = name
+        self.featured = featured
+        self.position = position
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        uuid = try container.decode(String.self, forKey: .uuid)
+        name = try container.decode(String.self, forKey: .name)
+        featured = try container.decodeIfPresent(Bool.self, forKey: .featured)
+        // Storyteller 2.x sends numeric positions while 3.x may serialise them
+        // as strings ("1", "1.5"); accept both without dropping the book row.
+        if let value = try? container.decodeIfPresent(Double.self, forKey: .position) {
+            position = value.isFinite ? value : nil
+        } else if let text = try? container.decodeIfPresent(String.self, forKey: .position),
+                  let parsed = Double(text.trimmingCharacters(in: .whitespacesAndNewlines)),
+                  parsed.isFinite {
+            position = parsed
+        } else {
+            position = nil
+        }
+        createdAt = try container.decodeIfPresent(FlexibleDate.self, forKey: .createdAt)
+        updatedAt = try container.decodeIfPresent(FlexibleDate.self, forKey: .updatedAt)
+    }
 }
 
 public struct Tag: Codable, Hashable, Sendable, Identifiable {

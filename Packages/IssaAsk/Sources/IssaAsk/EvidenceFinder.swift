@@ -358,6 +358,7 @@ public enum EvidenceFinder {
             end: retrieved.passage.start + NSMaxRange(local),
             words: PassageChunker.wordCount(text),
             text: text,
+            bookUUID: retrieved.passage.bookUUID,
         )
         return Evidence(
             excerpt: excerpt,

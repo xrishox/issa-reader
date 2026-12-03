@@ -1,5 +1,6 @@
 import Foundation
 import IssaCore
+import Synchronization
 
 /// The one way a model is allowed to ask for more of the book, in terms any
 /// model can call: one string in, numbered excerpts out.
@@ -43,7 +44,11 @@ public final class BookSearchTool: AskTool {
         "Words to look for, such as a character's name or a thing that happened."
 
     public var toolDescription: String {
-        callLimit == 2 ? Self.description : Self.description.replacingOccurrences(
+        if activeScope.withLock({ $0?.isSeries }) == true {
+            let limit = callLimit == 2 ? "twice" : "\(callLimit) times"
+            return "Search the earlier books the reader has finished and the part of this book they have already read for more excerpts. Use this only when the excerpts you were given do not answer the question. You may search at most \(limit)."
+        }
+        return callLimit == 2 ? Self.description : Self.description.replacingOccurrences(
             of: "You may search at most twice.", with: "You may search at most \(callLimit) times.",
         )
     }
@@ -91,6 +96,9 @@ public final class BookSearchTool: AskTool {
     /// later than this could be answered from whichever book was opened since.
     private let bookUUID: String
     private let boundary: ReadingBoundary
+    /// Non-nil when searching across earlier series volumes alongside the open book;
+    /// updated by `AskEngine` whenever the effective scope is guarded or narrowed.
+    private let activeScope: Mutex<AskScope?>
     private let budget = SearchBudget()
     /// One call at a time, so each numbers from where the last one stopped.
     private let gate = AskTurnstile()
@@ -113,16 +121,24 @@ public final class BookSearchTool: AskTool {
         tokenCap: Int = BookSearchTool.defaultTokenCap,
         embedder: (any EmbeddingModel)? = nil,
         semanticOptions: AskProfile.SemanticOptions? = nil,
+        scope: AskScope? = nil,
     ) {
         self.store = store
         self.bookUUID = bookUUID
         self.boundary = boundary
+        self.activeScope = Mutex(scope)
         self.render = render
         self.callLimit = callLimit
         self.passageLimit = passageLimit
         self.tokenCap = tokenCap
         self.embedder = embedder
         self.semanticOptions = semanticOptions
+    }
+
+    /// Updates the tool's active series scope to match `AskEngine`'s guarded
+    /// and narrowed scope so dropped or unguarded volumes are never searched.
+    func setScope(_ scope: AskScope?) {
+        activeScope.withLock { $0 = scope }
     }
 
     // MARK: - AskTool
@@ -160,20 +176,7 @@ public final class BookSearchTool: AskTool {
         // prompt, and a search should return what matched it — without this a
         // search with one hit came back padded with a recent passage that did
         // not mention the word at all.
-        let retriever = AskRetriever(
-            store: store, bookUUID: bookUUID, boundary: boundary, allowsFastPath: false,
-            recencyPassages: 0,
-        )
-        // Only layer semantic spans onto follow-up searches when the tool's
-        // token cap comfortably holds multi-passage spans (~300+ tokens each).
-        // Under tight caps (e.g. Apple's 300-token tool budget), native short
-        // passages avoid mid-paragraph truncation.
         let useSemantic = tokenCap >= Self.minimumSemanticTokenCap
-        let semanticRetriever = useSemantic ? embedder.map {
-            SemanticRetriever(
-                store: store, bookUUID: bookUUID, boundary: boundary, embedder: $0,
-            )
-        } : nil
         let excluded = await budget.excludedPassages()
         // Keep single-turn searches (`excluded.isEmpty`) identical to upstream;
         // only follow-up searches widen retrieval to compensate for already-shown
@@ -185,12 +188,35 @@ public final class BookSearchTool: AskTool {
         let toolSemanticOptions = useSemantic ? semanticOptions.map { _ in
             AskProfile.SemanticOptions.search(passages: fetchLimit, neighbourRadius: toolNeighbours)
         } : nil
-        let retrieval = (try? await retriever.retrieveWithSemantic(
-            question: query,
-            limit: fetchLimit,
-            semanticRetriever: semanticRetriever,
-            semanticOptions: toolSemanticOptions,
-        ))?.retrieval
+        let scope = activeScope.withLock { $0 }
+        let retrieval: AskRetriever.Retrieval?
+        if let scope, scope.isSeries {
+            let seriesRetriever = SeriesRetriever(
+                store: store, scope: scope, recencyPassages: 0, reservesCurrentFloor: false,
+            )
+            retrieval = (try? await seriesRetriever.retrieveWithSemantic(
+                question: query,
+                limit: fetchLimit,
+                embedder: useSemantic ? embedder : nil,
+                semanticOptions: toolSemanticOptions,
+            ))?.retrieval
+        } else {
+            let retriever = AskRetriever(
+                store: store, bookUUID: bookUUID, boundary: boundary, allowsFastPath: false,
+                recencyPassages: 0,
+            )
+            let semanticRetriever = useSemantic ? embedder.map {
+                SemanticRetriever(
+                    store: store, bookUUID: bookUUID, boundary: boundary, embedder: $0,
+                )
+            } : nil
+            retrieval = (try? await retriever.retrieveWithSemantic(
+                question: query,
+                limit: fetchLimit,
+                semanticRetriever: semanticRetriever,
+                semanticOptions: toolSemanticOptions,
+            ))?.retrieval
+        }
         var ranked: [PassageRanker.Ranked] = []
         var hadMatchesBeforeDedup = false
         // The best two, not the first two. Retrieval hands these back in book
@@ -208,8 +234,12 @@ public final class BookSearchTool: AskTool {
         guard !ranked.isEmpty else {
             return hadMatchesBeforeDedup ? Self.alreadyShown : Self.noMatches
         }
+        let bookLabel: (Passage) -> String? = { [scope] passage in
+            scope?.bookLabel(for: passage)
+        }
         let (text, shown) = Self.excerpts(
-            ranked.map(\.passage), numberingFrom: firstOrdinal, render: render, tokenCap: tokenCap,
+            ranked.map(\.passage), numberingFrom: firstOrdinal, render: render,
+            tokenCap: tokenCap, bookLabel: bookLabel,
         )
         await budget.record(shown)
         return text
@@ -228,13 +258,16 @@ public final class BookSearchTool: AskTool {
     static func excerpts(
         _ passages: [Passage], numberingFrom firstOrdinal: Int,
         render: (Passage) -> String = { $0.displayText }, tokenCap: Int = BookSearchTool.defaultTokenCap,
+        bookLabel: (Passage) -> String? = { _ in nil },
     ) -> (text: String, shown: [Int: Passage]) {
         var lines: [String] = []
         var shown: [Int: Passage] = [:]
         var spent = 0
         for (offset, passage) in passages.enumerated() {
             let ordinal = firstOrdinal + offset
-            let head = "[\(ordinal)] (Section \(passage.spineIndex + 1)) "
+            let location = bookLabel(passage).map { "Book \($0), Section \(passage.spineIndex + 1)" }
+                ?? "Section \(passage.spineIndex + 1)"
+            let head = "[\(ordinal)] (\(location)) "
             let room = tokenCap - spent - AskPromptBuilder.estimatedTokens(head)
             guard room > 20 || lines.isEmpty else { break }
             let body = truncated(render(passage), toTokens: max(room, 20))

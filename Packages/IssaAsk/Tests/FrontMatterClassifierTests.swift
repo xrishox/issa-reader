@@ -15,7 +15,7 @@ private actor ConstantEmbeddingModel: EmbeddingModel {
 }
 
 /// Minimal stored-ZIP EPUB builder for end-to-end `AskIndexStore` tests.
-private enum TestEPUB {
+enum TestEPUB {
     struct Chapter {
         let href: String
         let navTitle: String?
@@ -782,8 +782,8 @@ struct FrontMatterClassifierTests {
         try dbQueue.close()
 
         // Re-open on a fresh store instance (simulating app upgrade) and call `prepare(source:)`.
-        // Default filtering is OFF, so s1 stays visible until toggled on — and toggling on hides s1
-        // immediately with zero index rebuild.
+        // Default filtering is ON, so s1 is hidden immediately upon upgrade with zero index rebuild,
+        // and toggling off reveals s1 immediately.
         let upgradedStore = AskIndexStore(directory: directory)
         let rebuilt = try await upgradedStore.prepare(source: source)
         #expect(!rebuilt, "lazy classification must not rebuild an already-current v6/s2 index")
@@ -801,19 +801,19 @@ struct FrontMatterClassifierTests {
         try verifyQueue.close()
         #expect(remainingVectors == embeddedCount)
 
-        // Default off: Zephryx (from s1) is still visible until the setting is enabled.
+        // Default on: Zephryx (from s1) is hidden immediately without rebuilding.
         let ch1 = ReadingBoundary(spineIndex: 2, charOffset: 500)
+        let unmetDefaultOn = try await upgradedStore.unmetWords(["Zephryx", "Mira"], in: uuid, before: ch1)
+        #expect(unmetDefaultOn == ["Zephryx"])
+
+        // Toggling off immediately reveals s1 without rebuilding; toggling back on hides it again.
+        upgradedStore.setParatextFilteringEnabled(false)
         let unmetOff = try await upgradedStore.unmetWords(["Zephryx", "Mira"], in: uuid, before: ch1)
         #expect(unmetOff.isEmpty)
 
-        // Toggling on immediately hides s1 without rebuilding; toggling back off restores it.
         upgradedStore.setParatextFilteringEnabled(true)
-        let unmetOn = try await upgradedStore.unmetWords(["Zephryx", "Mira"], in: uuid, before: ch1)
-        #expect(unmetOn == ["Zephryx"])
-
-        upgradedStore.setParatextFilteringEnabled(false)
-        let unmetOffAgain = try await upgradedStore.unmetWords(["Zephryx", "Mira"], in: uuid, before: ch1)
-        #expect(unmetOffAgain.isEmpty)
+        let unmetOnAgain = try await upgradedStore.unmetWords(["Zephryx", "Mira"], in: uuid, before: ch1)
+        #expect(unmetOnAgain == ["Zephryx"])
     }
 
     @Test("back-matter glossary and next-book preview stay hidden even when the reader finishes at the final spine")

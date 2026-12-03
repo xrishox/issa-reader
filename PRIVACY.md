@@ -18,11 +18,14 @@ server at all. Those books, and your place in them, stay on your device.
 
 "Ask AI about your books" answers on your device unless you choose otherwise. If
 you turn on Apple's servers in Settings › Ask AI, a question you send there goes
-to Apple's Private Cloud Compute, with the book you are reading up to your place.
+to Apple's Private Cloud Compute, with the book you are reading up to your place
+(and, when you choose to ask across a series, excerpts from earlier downloaded
+whole-number books in that series).
 If you connect your own Anthropic or OpenAI account in Settings › Ask AI, a
 question you send to that provider goes there, with the book you are reading up
-to your place, under your account with them. Nothing changes unless you turn one
-of these on.
+to your place (and, when you choose to ask across a series, excerpts from
+earlier downloaded whole-number books in that series), under your account with
+them. Nothing changes unless you turn one of these on.
 
 The rest of this document says exactly what that means, because Apple's
 [App Store Review Guideline 5.1.1(i)](https://developer.apple.com/app-store/review/guidelines/#privacy)
@@ -92,15 +95,18 @@ described in the next section.
   below).
 - **A text index of a book you ask questions about** — one small database per
   book, holding that book's own words so the app can search what you have
-  already read. It is built on your device the first time you ask a question
-  about that book, is excluded from iCloud backup, and is deleted when you
-  delete the download, remove a book you added from your files, or sign out
-  (books from your server). Your questions and the answers are never written
-  down: they exist while the sheet is open and are gone when you close it.
+  already read. It is built on your device when you open Ask for a book (and for
+  earlier downloaded whole-number books in the same series when Apple's servers
+  or a connected AI account is available), is excluded from iCloud backup, and
+  is deleted when you delete the download, remove a book you added from your
+  files, or sign out (books from your server). Your questions and the answers
+  are never written down: they exist while the sheet is open and are gone when
+  you close it.
 - **An optional on-device search model**, if you choose to download it in
   Settings › Ask AI about this book (~307 MB, excluded from iCloud backup). It
-  indexes the book locally on your device; only what you have already read is
-  ever searched, and the download can be removed at any time from Settings.
+  indexes the book locally on your device; only what you have already read in
+  the current book (plus earlier downloaded books if you ask across a series)
+  is ever searched, and the download can be removed at any time from Settings.
 - **Books you add from your files** — a copy of each EPUB you choose, its cover
   and any narration extracted from it, kept in the app's own container and
   excluded from iCloud backup (the original stays where you chose it from). Your
@@ -150,7 +156,10 @@ Settings › Ask AI, after a screen that says what they are sent; from then on
 they are one of the places the Ask screen offers for a question, and you can
 make them the starting point for new questions. A question you send there goes
 to Apple's Private Cloud Compute servers with the book you are reading, up to
-your place, and the answer comes back. Nothing from after your place is sent.
+your place (and, when you choose to ask across a series, excerpts from earlier
+whole-number books of that series already downloaded on your device along with
+their series book numbers), and the
+answer comes back. Nothing from after your place in the current book is sent.
 Governed by [Apple's privacy policy](https://www.apple.com/legal/privacy/).
 Requests count against a daily allowance tied to your Apple Account. The
 developer receives nothing, either way. If Apple's servers cannot be reached, or
@@ -172,7 +181,9 @@ your ChatGPT account (`auth.openai.com`) to use your ChatGPT plan. Nothing about
 Ask changes until you do. Adding one shows what will be sent and to whom, and
 saves nothing until you agree. After that, a question goes to that provider only
 when you choose it in the Ask screen, or make it your default in Settings: the
-question and the book you are reading, up to your place. If you ask follow-up
+question and the book you are reading, up to your place (plus, when you choose
+to ask across a series, excerpts from earlier whole-number books of that series
+already downloaded on your device along with their series book numbers). If you ask follow-up
 questions while that Ask screen stays open, earlier questions and answers from
 that screen are sent again to the same provider so it can keep the thread
 together (along with a random in-memory caching identifier that carries nothing

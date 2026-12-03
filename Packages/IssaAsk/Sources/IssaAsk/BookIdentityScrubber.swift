@@ -38,14 +38,35 @@ public struct BookIdentityScrubber: Sendable {
     public init(package: EPUBPackage) {
         let metadata = package.metadata
         self.init(
-            title: metadata.title,
+            titles: metadata.title.map { [$0] } ?? [],
             authors: metadata.authors,
             chapterTitles: package.navigation.map(\.title),
             storyStart: Self.storyStart(package: package),
         )
     }
 
+    /// Merges titles, authors, and chapter headings across every volume in a
+    /// series while keeping `primary`'s `storyStart` for everything-read.
+    public init(primary: EPUBPackage, others: [EPUBPackage]) {
+        let all = [primary] + others
+        self.init(
+            titles: all.compactMap(\.metadata.title),
+            authors: all.flatMap(\.metadata.authors),
+            chapterTitles: all.flatMap { $0.navigation.map(\.title) },
+            storyStart: Self.storyStart(package: primary),
+        )
+    }
+
     public init(title: String?, authors: [String], chapterTitles: [String], storyStart: Int = 0) {
+        self.init(
+            titles: title.map { [$0] } ?? [],
+            authors: authors,
+            chapterTitles: chapterTitles,
+            storyStart: storyStart,
+        )
+    }
+
+    public init(titles rawTitles: [String], authors: [String], chapterTitles: [String], storyStart: Int = 0) {
         var headings: Set<String> = []
         for chapter in chapterTitles {
             let whole = Self.normalised(chapter)
@@ -53,7 +74,9 @@ public struct BookIdentityScrubber: Sendable {
             for part in Self.parts(of: whole) where part.count >= Self.shortestHeading { headings.insert(part) }
         }
         var titles: [String] = []
-        if let title = title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
+        for rawTitle in rawTitles {
+            let title = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !title.isEmpty else { continue }
             titles.append(title)
             // The main title without its subtitle, which is how the running
             // text more often names it.
@@ -63,6 +86,7 @@ public struct BookIdentityScrubber: Sendable {
             }
         }
         var names: [String] = []
+        var seenNames: Set<String> = []
         for author in authors {
             let trimmed = author.trimmingCharacters(in: .whitespacesAndNewlines)
             // A sort name, "Carroll, Lewis", is written "Lewis Carroll" in a
@@ -73,8 +97,8 @@ public struct BookIdentityScrubber: Sendable {
             // A full name only — two words or more — so a one-word pen name
             // that is also an ordinary word is never rewritten in prose.
             guard natural.split(separator: " ").count >= 2, natural.count >= 6 else { continue }
-            names.append(natural)
-            if natural != trimmed { names.append(trimmed) }
+            if seenNames.insert(natural.lowercased()).inserted { names.append(natural) }
+            if natural != trimmed, seenNames.insert(trimmed.lowercased()).inserted { names.append(trimmed) }
         }
         // A line that is the title, or "by" and an author, is front matter.
         for line in titles.map(Self.normalised) + names.flatMap({ [Self.normalised($0), "by " + Self.normalised($0)] })

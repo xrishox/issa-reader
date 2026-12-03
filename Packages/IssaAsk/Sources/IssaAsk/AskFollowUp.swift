@@ -5,7 +5,8 @@ extension Passage {
     /// already shown to the model in this conversation.
     func isCovered(by shown: some Sequence<Passage>) -> Bool {
         shown.contains {
-            $0.spineIndex == spineIndex && start >= $0.start && end <= $0.end
+            $0.bookUUID == bookUUID && $0.spineIndex == spineIndex
+                && start >= $0.start && end <= $0.end
         }
     }
 }
@@ -71,9 +72,10 @@ enum AskFollowUp {
     }
 
     /// Merges contextualised follow-up hits ahead of raw hits, deduplicated by
-    /// passage span and returned in book order with sequential priorities.
+    /// passage span and returned in chronological order with sequential priorities.
     static func mergingRanked(
         primary: [PassageRanker.Ranked], secondary: [PassageRanker.Ranked],
+        volumeOrder: (String) -> Int = { _ in 0 },
     ) -> [PassageRanker.Ranked] {
         var seen: Set<Passage> = []
         var merged: [PassageRanker.Ranked] = []
@@ -83,7 +85,8 @@ enum AskFollowUp {
             merged.append(PassageRanker.Ranked(retrieved: item.retrieved, priority: merged.count))
         }
         return merged.sorted {
-            ($0.passage.spineIndex, $0.passage.start) < ($1.passage.spineIndex, $1.passage.start)
+            (volumeOrder($0.passage.bookUUID), $0.passage.spineIndex, $0.passage.start)
+                < (volumeOrder($1.passage.bookUUID), $1.passage.spineIndex, $1.passage.start)
         }
     }
 

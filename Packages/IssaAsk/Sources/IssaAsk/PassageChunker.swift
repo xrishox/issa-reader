@@ -24,9 +24,14 @@ public struct Passage: Sendable, Hashable {
     /// units. Trim it at the front and the cut lands a character or two late,
     /// which is a word of the next sentence the reader has not read.
     public var text: String
+    /// Which book this passage belongs to. Empty for hand-constructed single-book
+    /// passages; stamped by `AskIndexStore` on every read so multi-book series
+    /// conversations never collide on chapter index or character offsets.
+    public var bookUUID: String
 
     public init(
         spineIndex: Int, ordinal: Int, start: Int, end: Int, words: Int, text: String,
+        bookUUID: String = "",
     ) {
         self.spineIndex = spineIndex
         self.ordinal = ordinal
@@ -34,6 +39,7 @@ public struct Passage: Sendable, Hashable {
         self.end = end
         self.words = words
         self.text = text
+        self.bookUUID = bookUUID
     }
 
     public var range: NSRange { NSRange(location: start, length: end - start) }

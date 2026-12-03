@@ -322,4 +322,39 @@ struct QueryTermsTests {
         #expect(QueryTerms.isBookRole("Authors"))
         #expect(!QueryTerms.isBookRole("authority"))
     }
+
+    @Test("unspaced commas split follow-up openers and still catch glued unread names")
+    func unspacedCommasSplitCleanly() {
+        let opener = QueryTerms.extract(from: "Anyway,Gatsby's real name was James Gatz,right?")
+        #expect(!opener.nameCandidates.contains("anyway"))
+        #expect(opener.nameCandidates.contains("gatsby"))
+        #expect(opener.nameCandidates.contains("james"))
+        #expect(opener.nameCandidates.contains("gatz"))
+
+        let trap = QueryTerms.extract(from: "Hold on,Voldemort?")
+        #expect(trap.nameCandidates.contains("voldemort"))
+    }
+
+    @Test("plural structure words and catch/refresh recap imperatives are not probed as names")
+    func pluralStructureWordsAndRecapImperatives() {
+        let plural = QueryTerms.extract(from: "What happened in Chapters 3 and 4 across Books 1 and 2?")
+        #expect(!plural.nameCandidates.contains("chapters"))
+        #expect(!plural.nameCandidates.contains("books"))
+
+        let catchUp = QueryTerms.extract(from: "Catch me up on the story so far.")
+        #expect(!catchUp.nameCandidates.contains("catch"))
+
+        let refresh = QueryTerms.extract(from: "Refresh my memory on what happened so far.")
+        #expect(!refresh.nameCandidates.contains("refresh"))
+    }
+
+    @Test("sanitise clamps long questions on whole-word boundaries instead of slicing a name")
+    func sanitiseClampsOnWholeWord() {
+        let lead = String(repeating: "word ", count: 59) // 295 chars
+        let long = lead + "Telemachus visited Sparta?"
+        let clamped = QueryTerms.sanitise(long)
+        #expect(clamped.count <= QueryTerms.maximumQuestionLength)
+        #expect(!clamped.hasSuffix("Telema"))
+        #expect(clamped.hasSuffix("word"))
+    }
 }

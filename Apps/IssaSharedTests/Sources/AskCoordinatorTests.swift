@@ -427,22 +427,22 @@ struct AskCoordinatorTests {
         #expect(PlaybackSettings(suiteName: name).askEnabled)
     }
 
-    @Test("skip-paratext setting defaults to off and persists across relaunch")
+    @Test("skip-paratext setting defaults to on and persists across relaunch")
     func askSkipParatextPersists() {
         let (defaults, name) = SharedFixtures.scratchDefaults()
         defer { UserDefaults.standard.removePersistentDomain(forName: name) }
 
         let settings = PlaybackSettings(suiteName: name)
-        #expect(!settings.askSkipParatext)
+        #expect(settings.askSkipParatext)
         #expect(defaults.object(forKey: "issa.ask.skipParatext") == nil)
-
-        settings.askSkipParatext = true
-        #expect(defaults.object(forKey: "issa.ask.skipParatext") as? Bool == true)
-        #expect(PlaybackSettings(suiteName: name).askSkipParatext)
 
         settings.askSkipParatext = false
         #expect(defaults.object(forKey: "issa.ask.skipParatext") as? Bool == false)
         #expect(!PlaybackSettings(suiteName: name).askSkipParatext)
+
+        settings.askSkipParatext = true
+        #expect(defaults.object(forKey: "issa.ask.skipParatext") as? Bool == true)
+        #expect(PlaybackSettings(suiteName: name).askSkipParatext)
     }
 
     @Test("a stored choice from before the default changed is kept, either way")

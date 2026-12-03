@@ -308,7 +308,7 @@ public final class PlaybackSettings {
         askAppleServersAgreed = store.object(forKey: Self.askAppleServersAgreedKey) as? Bool ?? false
         askProvidersOff = store.stringArray(forKey: Self.askProvidersOffKey) ?? []
         askSetupNudgeDismissed = store.object(forKey: Self.askSetupNudgeDismissedKey) as? Bool ?? false
-        askSkipParatext = store.object(forKey: Self.askSkipParatextKey) as? Bool ?? false
+        askSkipParatext = store.object(forKey: Self.askSkipParatextKey) as? Bool ?? true
         // Slide unless the reader chose otherwise — including a value this
         // build cannot read, which a later build might one day write. Absent
         // until the picker is first moved, as `progressScope` is.

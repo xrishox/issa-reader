@@ -64,6 +64,13 @@ final class AskJob {
     /// question was asked. The footer names this and not wherever the reader
     /// has turned to since.
     let boundary: ReadingBoundary
+    /// Non-nil when this conversation includes earlier downloaded books of the
+    /// series; captured by value at Turn 1 and narrowed if an earlier volume
+    /// fails to index or the question falls back to the on-device model.
+    var seriesScope: AskScope?
+    /// Honest footer for this job — names searched earlier books (and any
+    /// missing ones) in series mode, or `boundary.footer` for single-book asks.
+    var scopeFooter: String
     /// Where the reader asked for this question to be answered: on the device,
     /// or on Apple's servers. "Try again" asks the same place.
     let answerer: AskAnswerer
@@ -103,19 +110,22 @@ final class AskJob {
         answerer: AskAnswerer = .device,
         earlier: [Exchange] = [],
         engine: AskEngine? = nil,
+        seriesScope: AskScope? = nil,
     ) {
         self.bookUUID = bookUUID
         self.question = question
         self.earlier = earlier
         self.engine = engine
         self.boundary = boundary
+        self.seriesScope = seriesScope
+        self.scopeFooter = seriesScope?.footer ?? boundary.footer
         self.bookTitle = bookTitle
         self.answerer = answerer
         self.answeredBy = answerer
     }
 
     /// Continues an open conversation from the previous job, inheriting its
-    /// locked boundary, answerer, model metadata and engine.
+    /// locked boundary, series scope, answerer, model metadata and engine.
     convenience init(following previous: AskJob, question: String) {
         let prior: [Exchange] = if case let .answered(answer) = previous.state {
             previous.earlier + [Exchange(question: previous.question, answer: answer)]
@@ -130,6 +140,7 @@ final class AskJob {
             answerer: previous.answerer,
             earlier: prior,
             engine: previous.engine,
+            seriesScope: previous.seriesScope,
         )
         copyProviderMetadata(from: previous)
     }
@@ -146,6 +157,7 @@ final class AskJob {
             answerer: answerer,
             earlier: Array(earlier.dropLast()),
             engine: engine,
+            seriesScope: seriesScope,
         )
         restored.copyProviderMetadata(from: self)
         restored.state = .answered(last.answer)
@@ -156,6 +168,7 @@ final class AskJob {
         answeredBy = other.answeredBy
         providerModelName = other.providerModelName
         usesChatGPTPlan = other.usesChatGPTPlan
+        scopeFooter = other.scopeFooter
     }
 
     /// Whether the sheet should offer a follow-up field under this answer.

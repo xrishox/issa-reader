@@ -36,6 +36,155 @@ public struct SeriesGroup: Sendable, Hashable, Identifiable {
         else { return nil }
         return held.count
     }
+
+    /// Earlier whole-number books in `book`'s primary series, split into those
+    /// whose text is already on this device (`usable`) and those in the library
+    /// with a text edition that are not downloaded (`missing`).
+    ///
+    /// Whole numbers `>= 1` only: prequels (`< 1`, such as `0.1` or `0.2`) and
+    /// fractional novellas (`1.5`, `2.5`) are deliberately skipped because
+    /// later-published prequels and side stories frequently spoil the main
+    /// numbered books. Never downloads anything (Flag 2) and treats included
+    /// earlier numbered books as finished (Flag 1).
+    public struct EarlierBooks: Sendable, Equatable {
+        public struct Entry: Sendable, Equatable {
+            public let book: Book
+            public let number: Int
+            public let fileURL: URL
+            public init(book: Book, number: Int, fileURL: URL) {
+                self.book = book
+                self.number = number
+                self.fileURL = fileURL
+            }
+        }
+
+        public let currentNumber: Int
+        public let usable: [Entry]
+        public let missing: [Int]
+
+        public static let empty = EarlierBooks(currentNumber: 0, usable: [], missing: [])
+    }
+
+    public static func earlierBooks(
+        for book: Book,
+        in catalogue: [Book],
+        textURL: (Book) -> URL?,
+    ) -> EarlierBooks {
+        // Prefer a featured numbered series if present; otherwise primarySeries.
+        let chosenSeries = book.series.first { $0.featured == true && $0.position != nil }
+            ?? book.primarySeries
+        guard let series = chosenSeries,
+              let currentPos = series.position,
+              currentPos.isFinite,
+              currentPos >= 1,
+              currentPos <= 10_000,
+              currentPos == currentPos.rounded()
+        else { return .empty }
+
+        let currentNumber = Int(currentPos)
+        guard currentNumber > 1 else { return .empty }
+
+        let seriesKey = normalizedSeriesKey(series.name)
+        guard !seriesKey.isEmpty else { return .empty }
+        let currentLanguage = baseLanguage(book.language)
+        let currentAuthors = authorKeys(of: book)
+
+        // Collect strictly earlier whole-number siblings in the same series,
+        // deduplicated by integer position (preferring a downloaded copy, then
+        // the most recently positioned copy).
+        var byNumber: [Int: (book: Book, url: URL?)] = [:]
+        var seenUUIDs: Set<String> = [book.uuid]
+        for sibling in catalogue {
+            guard seenUUIDs.insert(sibling.uuid).inserted else { continue }
+            guard let membership = matchingSeriesMembership(
+                in: sibling, matching: series, normalizedName: seriesKey,
+                currentIsLocal: book.isLocal, currentAuthors: currentAuthors,
+            ),
+                  let pos = membership.position,
+                  pos.isFinite,
+                  pos >= 1,
+                  pos == pos.rounded(),
+                  pos < currentPos
+            else { continue }
+
+            // Skip mismatched languages when both books declare one.
+            if let currentLanguage, let siblingLanguage = baseLanguage(sibling.language),
+               siblingLanguage != currentLanguage {
+                continue
+            }
+
+            let number = Int(pos)
+            let url = textURL(sibling)
+            // Audiobook-only siblings have no text to search or download for Ask.
+            guard url != nil || sibling.isLocal || sibling.isReadable else { continue }
+            if let existing = byNumber[number] {
+                if existing.url == nil, url != nil {
+                    byNumber[number] = (sibling, url)
+                } else if (existing.url != nil) == (url != nil),
+                          (sibling.position?.timestamp ?? -.infinity)
+                              > (existing.book.position?.timestamp ?? -.infinity) {
+                    byNumber[number] = (sibling, url)
+                }
+            } else {
+                byNumber[number] = (sibling, url)
+            }
+        }
+
+        var usable: [EarlierBooks.Entry] = []
+        var missing: [Int] = []
+        for number in byNumber.keys.sorted() {
+            guard let match = byNumber[number] else { continue }
+            if let url = match.url {
+                usable.append(.init(book: match.book, number: number, fileURL: url))
+            } else {
+                missing.append(number)
+            }
+        }
+        return EarlierBooks(currentNumber: currentNumber, usable: usable, missing: missing)
+    }
+
+    /// Matches a positioned membership in `sibling`: by server series UUID when
+    /// both books are server books, or by normalized name plus a shared author
+    /// (when both books declare authors) to avoid merging unrelated series that
+    /// happen to share a title.
+    private static func matchingSeriesMembership(
+        in sibling: Book,
+        matching target: SeriesMembership,
+        normalizedName: String,
+        currentIsLocal: Bool,
+        currentAuthors: Set<String>,
+    ) -> SeriesMembership? {
+        if !currentIsLocal, !sibling.isLocal, !target.uuid.isEmpty,
+           let byUUID = sibling.series.first(where: { $0.uuid == target.uuid && $0.position != nil }) {
+            return byUUID
+        }
+        guard let byName = sibling.series.first(where: {
+            normalizedSeriesKey($0.name) == normalizedName && $0.position != nil
+        }) else { return nil }
+        let siblingAuthors = authorKeys(of: sibling)
+        if !currentAuthors.isEmpty, !siblingAuthors.isEmpty,
+           currentAuthors.isDisjoint(with: siblingAuthors) {
+            return nil
+        }
+        return byName
+    }
+
+    private static func authorKeys(of book: Book) -> Set<String> {
+        Set(book.authors.map {
+            $0.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        }.filter { !$0.isEmpty })
+    }
+
+    private static func normalizedSeriesKey(_ name: String) -> String {
+        name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    private static func baseLanguage(_ language: String?) -> String? {
+        guard let trimmed = language?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !trimmed.isEmpty
+        else { return nil }
+        return trimmed.split(whereSeparator: { $0 == "-" || $0 == "_" }).first.map(String.init)
+    }
 }
 
 /// The rails the Library's Browse screen and the Reading tab show, derived from

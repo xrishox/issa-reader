@@ -98,6 +98,12 @@ public struct AskRetriever: Sendable {
     /// Zero for the `searchBook` tool: the recent pages are already in the
     /// prompt, and a search result is what matched the search.
     private let recencyPassages: Int
+    /// Per-call override for paratext filtering (`true` forces PR #21's filter
+    /// on for earlier series volumes regardless of the reader's toggle).
+    private let skipsParatext: Bool?
+    /// Per-scope defense-in-depth hidden spines for earlier volumes (nil for
+    /// single-book asks).
+    private let extraHiddenSpines: Set<Int>?
 
     public init(
         store: AskIndexStore,
@@ -105,12 +111,16 @@ public struct AskRetriever: Sendable {
         boundary: ReadingBoundary,
         allowsFastPath: Bool = true,
         recencyPassages: Int = Limits.recencyPassages,
+        skipsParatext: Bool? = nil,
+        extraHiddenSpines: Set<Int>? = nil,
     ) {
         self.store = store
         self.bookUUID = bookUUID
         self.boundary = boundary
         self.allowsFastPath = allowsFastPath
         self.recencyPassages = recencyPassages
+        self.skipsParatext = skipsParatext
+        self.extraHiddenSpines = extraHiddenSpines
     }
 
     // MARK: - Asking
@@ -135,7 +145,7 @@ public struct AskRetriever: Sendable {
         // general-purpose tagger misses ("Cheshire", "Ryn") is still recognised
         // as a name — and a character not yet met is still not.
         let known = (try? await store.topNames(
-            in: bookUUID, before: boundary, limit: Limits.knownNames,
+            in: bookUUID, before: boundary, limit: Limits.knownNames, skipsParatext: skipsParatext, extraHiddenSpines: extraHiddenSpines,
         )) ?? []
         // Thrown rather than defaulted: these decide which of the reader's
         // lower-case words the probe below checks, and an empty set would
@@ -149,7 +159,7 @@ public struct AskRetriever: Sendable {
         // the recap passages and let the model describe the Cat from memory
         // (R-04).
         let unmet = try await store.unmetWords(
-            terms.nameCandidates, in: bookUUID, before: boundary,
+            terms.nameCandidates, in: bookUUID, before: boundary, skipsParatext: skipsParatext, extraHiddenSpines: extraHiddenSpines,
         )
         // Retrieval is skipped when the answer is already known to be "not
         // yet": it would only cost a query whose results are thrown away.
@@ -189,7 +199,7 @@ public struct AskRetriever: Sendable {
             // profiles) so unembedded books and generic recaps behave identically
             // to upstream.
             let recap = try await store.recapPassages(
-                in: bookUUID, before: boundary, limit: limit,
+                in: bookUUID, before: boundary, limit: limit, skipsParatext: skipsParatext, extraHiddenSpines: extraHiddenSpines,
             )
             // A reader who opens the sheet before reading a word. The recap is
             // the first chip on it, so this is one tap away — and without the
@@ -269,7 +279,7 @@ public struct AskRetriever: Sendable {
         let ranked = EvidenceFinder.ranked(found)
         guard recencyPassages > 0 else { return (.evidence(ranked, kind: terms.kind), false) }
         let recent = try await store.recapPassages(
-            in: bookUUID, before: boundary, limit: recencyPassages,
+            in: bookUUID, before: boundary, limit: recencyPassages, skipsParatext: skipsParatext, extraHiddenSpines: extraHiddenSpines,
         )
         return (
             .evidence(
@@ -293,7 +303,7 @@ public struct AskRetriever: Sendable {
     /// from whichever scenes matched, in place of the story in order. None of
     /// them names anyone or anything in a book. Android's list is the same
     /// (`AskRetriever.genericRecapWords`), and the two are changed together.
-    private static let genericRecapWords: Set<String> = [
+    static let genericRecapWords: Set<String> = [
         "happened", "happen", "happening", "recap", "summarise", "summarize",
         "summary", "catch", "remind", "read", "reading", "story", "book",
         "chapter", "give", "brief", "quick", "short", "events", "plot",
@@ -410,6 +420,24 @@ public struct AskRetriever: Sendable {
         }
     }
 
+    /// Shared FTS evidence lookup with subject-less fallback and named-recap
+    /// search routing, used by `SeriesRetriever` so earlier volumes share the
+    /// exact same FTS behaviour without duplicating `AskRetriever`'s queries.
+    func evidenceForSeries(for terms: QueryTerms, limit: Int) async throws -> [Evidence] {
+        // Named recaps ("What has happened to X so far?") must search for X
+        // rather than returning trailing book endings from every earlier volume.
+        var found: [Evidence]
+        if terms.isRecap, Self.namesATopic(terms) {
+            found = try await general(terms, subject: terms.kind.subject, limit: limit)
+        } else {
+            found = try await evidence(for: terms, limit: limit)
+        }
+        if found.isEmpty, terms.kind.subject != nil {
+            found = try await general(terms, subject: nil, limit: limit)
+        }
+        return found
+    }
+
     /// The sentences, before they are packaged. Public so a test can assert on
     /// the evidence itself rather than on what the prompt did with it.
     ///
@@ -423,7 +451,7 @@ public struct AskRetriever: Sendable {
         switch terms.kind {
         case .recap:
             let recap = try await store.recapPassages(
-                in: bookUUID, before: boundary, limit: limit,
+                in: bookUUID, before: boundary, limit: limit, skipsParatext: skipsParatext, extraHiddenSpines: extraHiddenSpines,
             )
             return EvidenceFinder.passages(Self.recapRanked(recap))
         case let .identity(subject):
@@ -469,14 +497,14 @@ public struct AskRetriever: Sendable {
         guard let strict = FTSQuery.all(subject.tokens) else { return [] }
         var passages = try await store.passages(
             matching: strict, in: bookUUID, before: boundary, order: .bookOrder,
-            limit: Limits.evidencePool,
+            limit: Limits.evidencePool, skipsParatext: skipsParatext, extraHiddenSpines: extraHiddenSpines,
         )
         if subject.tokens.count > 1, let introduction = passages.first,
            let short = FTSQuery.all([subject.head]) {
             let anchor = (introduction.passage.spineIndex, introduction.passage.start)
             let shortForm = try await store.passages(
                 matching: short, in: bookUUID, before: boundary, order: .bookOrder,
-                limit: Limits.evidencePool,
+                limit: Limits.evidencePool, skipsParatext: skipsParatext, extraHiddenSpines: extraHiddenSpines,
             ).filter { ($0.passage.spineIndex, $0.passage.start) >= anchor }
             passages = Self.merged(passages, shortForm)
         }
@@ -526,7 +554,7 @@ public struct AskRetriever: Sendable {
 
         let passages = try await store.passages(
             matching: pattern, in: bookUUID, before: boundary, order: .bookOrder,
-            limit: Limits.evidencePool,
+            limit: Limits.evidencePool, skipsParatext: skipsParatext, extraHiddenSpines: extraHiddenSpines,
         )
         logIfCapped(passages.count, kind: "kinship")
         // Both ceilings, as on the identity path: what this question is
@@ -603,13 +631,14 @@ public struct AskRetriever: Sendable {
             if let pattern = FTSQuery.all(subject.tokens, andAnyOf: others) {
                 candidates = try await store.passages(
                     matching: pattern, in: bookUUID, before: boundary, order: .relevance,
-                    limit: Limits.generalPool,
+                    limit: Limits.generalPool, skipsParatext: skipsParatext, extraHiddenSpines: extraHiddenSpines,
                 )
             }
         }
         if candidates.isEmpty {
             candidates = try await store.retrieve(
                 terms: terms, in: bookUUID, before: boundary, limit: Limits.generalPool,
+                skipsParatext: skipsParatext, extraHiddenSpines: extraHiddenSpines,
             )
         }
         guard !candidates.isEmpty else { return [] }

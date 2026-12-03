@@ -64,4 +64,9 @@ public struct ReadingBoundary: Sendable, Hashable, Codable {
         "Answered based on content from the book up to this point. "
             + "The AI model can hallucinate or generate incorrect answers."
     }
+
+    /// A finished earlier volume: `readClause` admits every non-hidden passage,
+    /// and `FrontMatterClassifier.Classification.hidden(atSpine:)` hides all
+    /// front and back matter (including next-book previews at the back).
+    public static let endOfBook = ReadingBoundary(spineIndex: .max, charOffset: .max)
 }
